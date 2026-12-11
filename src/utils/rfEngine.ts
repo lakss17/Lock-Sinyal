@@ -614,6 +614,33 @@ export function generateShellScript(config: LockConfiguration): string {
 }
 
 /**
+ * Extract executable root shell lines stripped of outer `su -c "..."` wrappers
+ * so RadioMonitorPlugin.executeRootCommand (which itself runs `su -c`) executes cleanly.
+ */
+export function buildExecutableRootScript(config: LockConfiguration): string {
+  const blocks = generateAndroidCommands({ ...config, accessMode: 'root' });
+  const lines: string[] = [];
+
+  for (const block of blocks) {
+    for (const rawLine of block.command.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      // Skip final dumpsys grep line during lock execution so we don't spam huge output
+      if (trimmed.includes('dumpsys telephony.registry')) continue;
+
+      const suMatch = /^su\s+-c\s+"([\s\S]+)"$/.exec(trimmed);
+      if (suMatch) {
+        lines.push(suMatch[1].replace(/\\"/g, '"'));
+      } else {
+        lines.push(trimmed);
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
  * Convert recorded SignalPoint logs to a downloadable CSV string.
  */
 export function formatLogsAsCsv(logs: SignalPoint[]): string {

@@ -38,7 +38,7 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Setup Capacitor Android
+      - name: Setup Capacitor Android & Inject Native Radio Plugin
         run: |
           npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
@@ -48,6 +48,38 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+
+          # Copy native Android Telephony plugin & MainActivity registration
+          JAVA_DIR="android/app/src/main/java/id/sinyallock/rfmanager"
+          mkdir -p "$JAVA_DIR"
+          if [ -f "native-android/RadioMonitorPlugin.java" ]; then
+            cp native-android/RadioMonitorPlugin.java "$JAVA_DIR/RadioMonitorPlugin.java"
+          fi
+          if [ -f "native-android/MainActivity.java" ]; then
+            cp native-android/MainActivity.java "$JAVA_DIR/MainActivity.java"
+          fi
+
+          # Inject required Android radio/location permissions into AndroidManifest.xml
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            const perms = [
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.READ_PHONE_STATE"
+            ];
+            for (const p of perms) {
+              if (!xml.includes(p)) {
+                xml = xml.replace(
+                  "<application",
+                  `    <uses-permission android:name="${p}" />\n\n    <application`
+                );
+              }
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
+            console.log("Updated AndroidManifest.xml with Telephony & Location permissions.");
+          '
 
       - name: Build Debug APK
         working-directory: android

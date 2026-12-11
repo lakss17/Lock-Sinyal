@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildExecutableRootScript,
   calculateBandBitmask,
   calculateCAThroughput,
   classifySignalMetric,
@@ -124,4 +125,18 @@ test('generateTelemetryFrame produces carriers matching locked config and CSV ex
   assert.equal(lines.length, 2);
   assert.ok(lines[0].includes('RSRP (dBm)'));
   assert.ok(lines[1].includes('B3'));
+});
+
+test('buildExecutableRootScript strips outer su -c wrappers and comments for native root execution', () => {
+  const script = buildExecutableRootScript({
+    ...baseConfig,
+    accessMode: 'root',
+    networkMode: 'LTE_ONLY',
+    locked4GBands: ['B1', 'B3'],
+    locked5GBands: [],
+  });
+  assert.ok(!script.includes('su -c'), 'Should not double-nest su -c');
+  assert.ok(!script.includes('# '), 'Should omit comment lines');
+  assert.ok(script.includes('settings put global preferred_network_mode1 11'));
+  assert.ok(script.includes('AT+QNWPREFCFG="lte_band",1:3'));
 });

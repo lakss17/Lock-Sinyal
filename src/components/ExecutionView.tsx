@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Download, Phone } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, Phone, Play, ShieldCheck } from 'lucide-react';
 import { ANDROID_DIAL_SHORTCUTS } from '../data/bands';
 import type { AccessMode, ChipsetVendor, LockConfiguration } from '../types/rf';
 import {
@@ -12,9 +12,15 @@ import { PWAInstallButton } from './PWAInstallButton';
 
 interface ExecutionViewProps {
   config: LockConfiguration;
+  isNativeApk: boolean;
+  nativeHasRoot: boolean | null;
+  isRunningRootCmd: boolean;
+  rootExecOutput: string | null;
   onChangeAccessMode: (mode: AccessMode) => void;
   onChangeChipset: (chipset: ChipsetVendor) => void;
   onChangeSimSlot: (slot: 1 | 2) => void;
+  onOpenHiddenMenu: (target: 'radioInfo' | 'samsungBand' | 'mtkBand') => void;
+  onExecuteRootCommands: () => void;
 }
 
 const CHIPSETS: Array<{ value: ChipsetVendor; label: string; desc: string }> = [
@@ -25,9 +31,15 @@ const CHIPSETS: Array<{ value: ChipsetVendor; label: string; desc: string }> = [
 
 export function ExecutionView({
   config,
+  isNativeApk,
+  nativeHasRoot,
+  isRunningRootCmd,
+  rootExecOutput,
   onChangeAccessMode,
   onChangeChipset,
   onChangeSimSlot,
+  onOpenHiddenMenu,
+  onExecuteRootCommands,
 }: ExecutionViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -76,7 +88,7 @@ export function ExecutionView({
             Eksekusi Perangkat Android
           </h1>
           <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-            Salin perintah Root (Magisk/Termux) atau Non-Root (Shizuku/ADB/Dialer) sesuai chipset HP Anda.
+            Buka menu rahasia lock band langsung di HP Android, jalankan perintah Root (su), atau salin skrip Shizuku/ADB.
           </p>
         </div>
 
@@ -90,8 +102,105 @@ export function ExecutionView({
         </button>
       </section>
 
-      {/* PWA Install Card */}
-      <PWAInstallButton variant="card" />
+      {/* Direct Android Action Launchers (Works directly in installed APK!) */}
+      <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+            Aksi Langsung Lock Band di HP Android
+          </h2>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {config.accessMode === 'root'
+              ? 'Pada HP Android Root, Anda dapat menjalankan perintah lock band & mode jaringan langsung dari tombol su di bawah.'
+              : 'Android Non-Root membatasi aplikasi menulis register modem secara diam-diam. Gunakan tombol di bawah untuk langsung membuka menu Band Selection / RadioInfo bawaan sistem.'}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onOpenHiddenMenu('radioInfo')}
+            className="min-h-[48px] px-3.5 py-2.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30 text-left hover:bg-blue-100/70 dark:hover:bg-blue-950/60 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-800 dark:text-blue-300">
+              <span>RadioInfo (*#*#4636#*#*)</span>
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+              Force LTE Only / NR Only (Semua HP)
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenHiddenMenu('samsungBand')}
+            className="min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <span>Band Samsung (*#2263#)</span>
+              <ExternalLink className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              Pilih per-band LTE/5G One UI
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenHiddenMenu('mtkBand')}
+            className="min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <span>MTK EngineerMode</span>
+              <ExternalLink className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              BandMode MediaTek Dimensity/Helio
+            </div>
+          </button>
+        </div>
+
+        {/* Direct Root su Runner */}
+        {config.accessMode === 'root' && (
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Eksekusi Langsung via Root (su)
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {isNativeApk
+                      ? nativeHasRoot
+                        ? 'Akses Root (su) terdeteksi. Perintah akan dikirim langsung ke modem & RIL.'
+                        : 'Root (su) belum terdeteksi. Pastikan Magisk/KernelSU telah mengizinkan SinyalLock.'
+                      : 'Eksekusi langsung aktif otomatis saat dibuka dari APK SinyalLock di HP Android Root.'}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={onExecuteRootCommands}
+                disabled={isRunningRootCmd}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{isRunningRootCmd ? 'Menjalankan su...' : 'Jalankan Lock (Root su)'}</span>
+              </button>
+            </div>
+
+            {rootExecOutput && (
+              <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 font-mono text-xs overflow-x-auto leading-relaxed">
+                <code>{rootExecOutput}</code>
+              </pre>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* PWA Install Card (only in Web Browser, hidden inside installed Android APK) */}
+      {!isNativeApk && <PWAInstallButton variant="card" />}
 
       {/* Target Device Configuration */}
       <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">

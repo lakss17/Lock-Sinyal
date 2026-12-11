@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Activity, Layers, Lock, Moon, Sun, Terminal } from 'lucide-react';
 import { BAND_MAP, BUILTIN_PRESETS, LTE_BANDS, NR_BANDS } from './data/bands';
 import type {
@@ -14,10 +14,17 @@ import type {
   SignalPoint,
 } from './types/rf';
 import {
+  buildExecutableRootScript,
   calculateCAThroughput,
   formatLogsAsCsv,
   generateTelemetryFrame,
 } from './utils/rfEngine';
+import {
+  parseNativeRadioSnapshot,
+  type NativeSimInfo,
+  type ParsedNativeRadioState,
+} from './utils/nativeParser';
+import { getNativeRadioPlugin } from './utils/nativeRadio';
 import { MonitorView } from './components/MonitorView';
 import { BandLockView } from './components/BandLockView';
 import { CABuilderView } from './components/CABuilderView';
@@ -71,6 +78,9 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Activity }> = [
 ];
 
 export default function App() {
+  const nativePlugin = useMemo(() => getNativeRadioPlugin(), []);
+  const isNativeApk = nativePlugin !== null;
+
   const [activeTab, setActiveTab] = useState<AppTab>('monitor');
   const [config, setConfig] = useState<LockConfiguration>(() =>
     loadJson(STORAGE_CONFIG_KEY, DEFAULT_CONFIG)
@@ -91,6 +101,22 @@ export default function App() {
   const [tick, setTick] = useState<number>(20);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
   const [browserNetInfo, setBrowserNetInfo] = useState<string | null>(null);
+
+  // Native Android RadioMonitor state (100% real hardware readings on APK)
+  const [nativeGranted, setNativeGranted] = useState<boolean | null>(null);
+  const [nativeSims, setNativeSims] = useState<NativeSimInfo[]>([]);
+  const [nativeParsed, setNativeParsed] = useState<ParsedNativeRadioState | null>(null);
+  const [nativeError, setNativeError] = useState<string | null>(null);
+  const [nativeHasRoot, setNativeHasRoot] = useState<boolean | null>(null);
+  const [isRunningRootCmd, setIsRunningRootCmd] = useState<boolean>(false);
+  const [rootExecOutput, setRootExecOutput] = useState<string | null>(null);
+
+  const showNotice = useCallback((message: string) => {
+    setFeedbackBanner(message);
+    window.setTimeout(() => {
+      setFeedbackBanner((curr) => (curr === message ? null : curr));
+    }, 4200);
+  }, []);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -129,8 +155,9 @@ export default function App() {
     }
   }, [savedLogs]);
 
-  // Read real Android Chrome Network Information API when available
+  // Read Android Chrome Network Information API when running in browser preview
   useEffect(() => {
+    if (isNativeApk) return;
     const nav = navigator as Navigator & {
       connection?: {
         effectiveType?: string;
@@ -153,15 +180,17 @@ export default function App() {
     updateConn();
     conn.addEventListener?.('change', updateConn);
     return () => conn.removeEventListener?.('change', updateConn);
-  }, []);
+  }, [isNativeApk]);
 
   // Scroll to top cleanly when switching tabs
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab]);
 
-  // Initialize telemetry history with 18 deterministic points matching active config
+  // Initialize telemetry history: empty on Native APK (never seed fake Telkomsel data!),
+  // 18 deterministic preview points only in Browser Preview mode.
   const [history, setHistory] = useState<SignalPoint[]>(() => {
+    if (isNativeApk) return [];
     const initialCfg = loadJson(STORAGE_CONFIG_KEY, DEFAULT_CONFIG);
     const now = Date.now();
     const initial: SignalPoint[] = [];
@@ -171,13 +200,86 @@ export default function App() {
     return initial;
   });
 
-  // Live telemetry frame
-  const currentFrame = useMemo(() => generateTelemetryFrame(config, tick, Date.now()), [config, tick]);
-  const caStats = useMemo(() => calculateCAThroughput(config), [config]);
+  // Check native permissions & root status once on APK mount
+  useEffect(() => {
+    if (!nativePlugin) return;
+    let active = true;
 
-  // Live polling loop
+    (async () => {
+      try {
+        const perm = await nativePlugin.checkRadioPermissions();
+        if (active) setNativeGranted(Boolean(perm.granted));
+      } catch (err) {
+        if (active) {
+          setNativeGranted(false);
+          setNativeError(err instanceof Error ? err.message : 'Gagal memeriksa izin radio');
+        }
+      }
+
+      try {
+        const root = await nativePlugin.checkRootAccess();
+        if (active) setNativeHasRoot(Boolean(root.hasRoot));
+      } catch {
+        if (active) setNativeHasRoot(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [nativePlugin]);
+
+  // Fetch real Android radio snapshot from TelephonyManager
+  const fetchNativeSnapshot = useCallback(
+    async (simSlotOverride?: 1 | 2) => {
+      if (!nativePlugin) return;
+      try {
+        const snap = await nativePlugin.getRadioSnapshot({
+          simSlot: simSlotOverride ?? config.simSlot,
+          includeRootDumpsys: config.accessMode === 'root',
+        });
+
+        setNativeGranted(Boolean(snap.granted));
+        if (Array.isArray(snap.sims)) {
+          setNativeSims(snap.sims);
+        }
+
+        if (!snap.granted) {
+          setNativeParsed(null);
+          return;
+        }
+
+        const parsed = parseNativeRadioSnapshot(snap);
+        setNativeParsed(parsed);
+        setNativeError(null);
+        setHistory((prev) => [...prev.slice(-29), parsed.frame.point]);
+      } catch (err) {
+        setNativeError(
+          err instanceof Error ? err.message : 'Gagal membaca data seluler dari modem Android'
+        );
+      }
+    },
+    [nativePlugin, config.simSlot, config.accessMode]
+  );
+
+  // Trigger immediate real poll whenever permission granted, SIM slot changes, or mode changes
+  useEffect(() => {
+    if (!isNativeApk || !nativeGranted) return;
+    void fetchNativeSnapshot();
+  }, [isNativeApk, nativeGranted, config.simSlot, config.accessMode, fetchNativeSnapshot]);
+
+  // Live polling loop: Native Android hardware on APK, simulated preview on Web Browser
   useEffect(() => {
     if (!isPolling) return;
+
+    if (isNativeApk) {
+      if (!nativeGranted) return;
+      const timer = window.setInterval(() => {
+        void fetchNativeSnapshot();
+      }, pollIntervalMs);
+      return () => window.clearInterval(timer);
+    }
+
     const timer = window.setInterval(() => {
       setTick((prev) => {
         const next = prev + 1;
@@ -187,22 +289,124 @@ export default function App() {
       });
     }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [isPolling, pollIntervalMs, config]);
+  }, [isPolling, isNativeApk, nativeGranted, pollIntervalMs, config, fetchNativeSnapshot]);
 
-  const showNotice = (message: string) => {
-    setFeedbackBanner(message);
-    window.setTimeout(() => {
-      setFeedbackBanner((curr) => (curr === message ? null : curr));
-    }, 3600);
+  const simulatedFrame = useMemo(
+    () => (isNativeApk ? null : generateTelemetryFrame(config, tick, Date.now())),
+    [isNativeApk, config, tick]
+  );
+
+  const activeFrame = isNativeApk ? (nativeParsed?.frame ?? null) : simulatedFrame;
+  const caStats = useMemo(() => calculateCAThroughput(config), [config]);
+
+  const handleRequestNativePermissions = async () => {
+    if (!nativePlugin) return;
+    try {
+      const res = await nativePlugin.requestRadioPermissions();
+      setNativeGranted(Boolean(res.granted));
+      if (res.granted) {
+        showNotice('Izin sensor radio & lokasi diberikan. Membaca modem Android...');
+        await fetchNativeSnapshot();
+      } else {
+        showNotice('Izin Lokasi/Telepon ditolak. Aktifkan di Pengaturan Aplikasi Android.');
+      }
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Gagal meminta izin Lokasi & Telepon Android.'
+      );
+    }
   };
 
-  // Keep PCC & SCC aligned whenever locked bands change
+  const handleOpenHiddenMenu = async (target: 'radioInfo' | 'samsungBand' | 'mtkBand') => {
+    const codeMap = {
+      radioInfo: '*#*#4636#*#*',
+      samsungBand: '*#2263#',
+      mtkBand: '*#*#3646633#*#*',
+    };
+
+    if (nativePlugin) {
+      try {
+        const res = await nativePlugin.openHiddenMenu({ target });
+        if (res.opened === 'activity') {
+          showNotice(`Menu sistem ${target} dibuka langsung.`);
+        } else {
+          showNotice(`Dialer dibuka dengan kode ${res.code ?? codeMap[target]}.`);
+        }
+        return;
+      } catch (err) {
+        showNotice(
+          err instanceof Error
+            ? `Gagal membuka menu otomatis: ${err.message}. Ketik ${codeMap[target]} di Telepon.`
+            : `Ketik ${codeMap[target]} pada aplikasi Telepon Android Anda.`
+        );
+        return;
+      }
+    }
+
+    // Browser preview fallback: try tel: link cleanly or inform user
+    showNotice(
+      `Kode menu rahasia Android: ${codeMap[target]} (Buka langsung secara otomatis dari APK SinyalLock).`
+    );
+  };
+
+  const handleExecuteRootCommands = async () => {
+    if (!nativePlugin) {
+      showNotice(
+        'Eksekusi langsung su hanya tersedia saat dijalankan dari APK SinyalLock di HP Android Root.'
+      );
+      return;
+    }
+
+    const script = buildExecutableRootScript(config);
+    setIsRunningRootCmd(true);
+    setRootExecOutput(null);
+
+    try {
+      const res = await nativePlugin.executeRootCommand({ command: script });
+      const statusLine = `[exitCode=${res.exitCode}] ${res.success ? 'BERHASIL' : 'GAGAL'}`;
+      setRootExecOutput(`${statusLine}\n${res.output || '(tanpa keluaran teks)'}`);
+      if (res.success) {
+        showNotice('Perintah Root (su) selesai dijalankan. Memuat ulang bacaan modem...');
+        window.setTimeout(() => {
+          void fetchNativeSnapshot();
+        }, 2500);
+      } else {
+        showNotice(`Eksekusi Root gagal (exitCode ${res.exitCode}). Periksa izin Magisk/KernelSU.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menjalankan perintah su';
+      setRootExecOutput(`ERROR: ${msg}`);
+      showNotice(msg);
+    } finally {
+      setIsRunningRootCmd(false);
+    }
+  };
+
+  // Keep PCC, SCC, and NetworkMode aligned whenever locked bands change
   const syncCaWithLockedBands = (
     prev: LockConfiguration,
     next4G: string[],
     next5G: string[],
-    nextNetworkMode: NetworkMode = prev.networkMode
+    explicitNetworkMode?: NetworkMode
   ): LockConfiguration => {
+    let nextNetworkMode = explicitNetworkMode ?? prev.networkMode;
+
+    // Prevent stale "5G NSA" mode when user disables all 5G bands
+    if (!explicitNetworkMode) {
+      if (next5G.length === 0 && (nextNetworkMode === 'NR_NSA' || nextNetworkMode === 'NR_SA')) {
+        nextNetworkMode = 'LTE_ONLY';
+      } else if (next4G.length === 0 && next5G.length > 0 && nextNetworkMode === 'LTE_ONLY') {
+        nextNetworkMode = 'NR_SA';
+      } else if (
+        next4G.length > 0 &&
+        next5G.length > 0 &&
+        prev.locked5GBands.length === 0 &&
+        nextNetworkMode === 'LTE_ONLY'
+      ) {
+        nextNetworkMode = 'NR_NSA';
+      }
+    }
+
     const allLocked = [...next4G, ...next5G];
     const allowedSet = new Set(allLocked);
 
@@ -224,7 +428,7 @@ export default function App() {
       (s) => allowedSet.has(s.bandId) && s.bandId !== nextPcc
     );
 
-    // Auto-append newly locked band as SCC if room exists and it wasn't already present
+    // Auto-append newly locked band as SCC if room exists
     for (const id of allLocked) {
       if (
         id !== nextPcc &&
@@ -292,7 +496,9 @@ export default function App() {
       sccSlots: preset.sccSlots.map((s) => ({ ...s })),
     }));
     setTick((t) => t + 1);
-    showNotice(`Preset "${preset.name}" diterapkan (${[...preset.locked4GBands, ...preset.locked5GBands].join('+')}).`);
+    showNotice(
+      `Target preset "${preset.name}" dipilih (${[...preset.locked4GBands, ...preset.locked5GBands].join('+')}). Buka tab Eksekusi untuk menerapkan ke modem.`
+    );
   };
 
   const handleResetAllBands = () => {
@@ -310,7 +516,7 @@ export default function App() {
       ],
       pciLock: { ...prev.pciLock, enabled: false },
     }));
-    showNotice('Semua band umum Indonesia dikembalikan ke pengaturan default Auto 4G/5G.');
+    showNotice('Semua band umum Indonesia dikembalikan ke target default Auto 4G/5G.');
   };
 
   const handleChangeAccessMode = (mode: AccessMode) => {
@@ -321,18 +527,41 @@ export default function App() {
     }));
     showNotice(
       mode === 'root'
-        ? 'Beralih ke Mode Root: kontrol bitmask NV, AT Command, dan PCI Lock dibuka.'
-        : 'Beralih ke Mode Non-Root: menggunakan jalur Shizuku, ADB Wireless, dan Dialer.'
+        ? 'Mode Root aktif: pembacaan CA PhysicalChannelConfig & eksekusi perintah su dibuka.'
+        : 'Mode Non-Root aktif: membaca sensor TelephonyManager & membuka menu rahasia Android.'
     );
   };
 
+  const handleChangeSimSlot = (slot: 1 | 2) => {
+    setConfig((prev) => ({ ...prev, simSlot: slot }));
+    if (isNativeApk && nativeGranted) {
+      setHistory([]);
+      void fetchNativeSnapshot(slot);
+      showNotice(`Beralih pemantauan ke SIM ${slot}. Membaca operator & sel aktif...`);
+    }
+  };
+
   const handleApplyLockNow = () => {
+    if (isNativeApk) {
+      setActiveTab('execute');
+      if (config.accessMode === 'root' && nativeHasRoot) {
+        void handleExecuteRootCommands();
+      } else {
+        showNotice(
+          config.accessMode === 'root'
+            ? 'Tekan "Jalankan Lock (Root su)" di bawah setelah mengizinkan akses su di Magisk/KernelSU.'
+            : 'Mode Non-Root: gunakan tombol RadioInfo (*#*#4636#*#*), Samsung (*#2263#), atau MTK EngineerMode di bawah untuk menerapkan lock band.'
+        );
+      }
+      return;
+    }
+
     const nextFrame = generateTelemetryFrame(config, tick + 1, Date.now());
     setTick((t) => t + 1);
     setHistory((prev) => [...prev.slice(-29), nextFrame.point]);
-    setActiveTab('monitor');
+    setActiveTab('execute');
     showNotice(
-      `Konfigurasi ${caStats.caNotation} (${config.accessMode === 'root' ? 'Mode Root' : 'Mode Non-Root'}) aktif di Monitor Sinyal.`
+      `Target ${caStats.caNotation} siap diterapkan. Gunakan APK di HP Android untuk eksekusi langsung.`
     );
   };
 
@@ -354,12 +583,13 @@ export default function App() {
       };
     });
     setTick((t) => t + 1);
-    showNotice(`PCI Lock diperbarui ke sektor ${neighbor.bandId} · PCI ${neighbor.pci}.`);
+    showNotice(`Target PCI Lock diatur ke ${neighbor.bandId} · PCI ${neighbor.pci}. Jalankan di tab Eksekusi.`);
   };
 
   const handleCaptureLog = () => {
-    setSavedLogs((prev) => [currentFrame.point, ...prev].slice(0, 50));
-    showNotice(`Sampel sinyal ${currentFrame.point.timestamp} (${currentFrame.point.rsrp} dBm) dicatat.`);
+    if (!activeFrame) return;
+    setSavedLogs((prev) => [activeFrame.point, ...prev].slice(0, 50));
+    showNotice(`Sampel sinyal ${activeFrame.point.timestamp} (${activeFrame.point.rsrp} dBm) dicatat.`);
   };
 
   const handleExportCsv = () => {
@@ -475,16 +705,25 @@ export default function App() {
         {activeTab === 'monitor' && (
           <MonitorView
             config={config}
-            frame={currentFrame}
+            frame={activeFrame}
             history={history}
             caStats={caStats}
             isPolling={isPolling}
             pollIntervalMs={pollIntervalMs}
             savedLogs={savedLogs}
             browserNetInfo={browserNetInfo}
+            isNativeApk={isNativeApk}
+            nativeGranted={nativeGranted}
+            nativeSims={nativeSims}
+            nativeParsed={nativeParsed}
+            nativeError={nativeError}
             onTogglePolling={() => setIsPolling((p) => !p)}
             onChangeInterval={(ms) => setPollIntervalMs(ms)}
             onChangeAccessMode={handleChangeAccessMode}
+            onChangeSimSlot={handleChangeSimSlot}
+            onRequestNativePermissions={handleRequestNativePermissions}
+            onRefreshNative={() => void fetchNativeSnapshot()}
+            onOpenHiddenMenu={handleOpenHiddenMenu}
             onCaptureLog={handleCaptureLog}
             onClearLogs={() => {
               setSavedLogs([]);
@@ -564,11 +803,17 @@ export default function App() {
         {activeTab === 'execute' && (
           <ExecutionView
             config={config}
+            isNativeApk={isNativeApk}
+            nativeHasRoot={nativeHasRoot}
+            isRunningRootCmd={isRunningRootCmd}
+            rootExecOutput={rootExecOutput}
             onChangeAccessMode={handleChangeAccessMode}
             onChangeChipset={(chipset: ChipsetVendor) =>
               setConfig((prev) => ({ ...prev, chipset }))
             }
-            onChangeSimSlot={(simSlot: 1 | 2) => setConfig((prev) => ({ ...prev, simSlot }))}
+            onChangeSimSlot={handleChangeSimSlot}
+            onOpenHiddenMenu={handleOpenHiddenMenu}
+            onExecuteRootCommands={handleExecuteRootCommands}
           />
         )}
       </main>
@@ -578,7 +823,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <span>SinyalLock · Pengatur Band 4G/5G CA &amp; Monitor RF Android</span>
           <div className="flex items-center gap-2">
-            <PWAInstallButton variant="compact" />
+            {!isNativeApk && <PWAInstallButton variant="compact" />}
             <button
               type="button"
               onClick={() => setIsDark((d) => !d)}
