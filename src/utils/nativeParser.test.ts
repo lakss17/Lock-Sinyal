@@ -167,3 +167,122 @@ test('parseRootDumpsysCarriers parses PhysicalChannelConfig blocks cleanly', () 
   assert.equal(carriers[2].bandId, 'n40');
   assert.equal(carriers[2].generation, '5G');
 });
+
+test('parseNativeRadioSnapshot selects matching SIM PLMN cell on dual-SIM and reads SINR from liveSignalStrength when CellInfo SINR is null', () => {
+  const dualSimSnap: NativeRadioSnapshot = {
+    granted: true,
+    activeSubId: 2,
+    simSlot: 2,
+    sims: [
+      { subscriptionId: 1, simSlotIndex: 0, carrierName: 'Telkomsel', displayName: 'SIM 1', mcc: '510', mnc: '10' },
+      { subscriptionId: 2, simSlotIndex: 1, carrierName: 'XL', displayName: 'SIM 2', mcc: '510', mnc: '11' },
+    ],
+    operatorName: 'XL',
+    networkOperatorNumeric: '51011',
+    dataNetworkType: 'LTE',
+    overrideNetworkType: 'NONE',
+    isUsingCarrierAggregation: false,
+    cellBandwidthsKhz: [20000],
+    nrState: 'NONE',
+    liveSignalStrength: {
+      lteRsrp: -89,
+      lteRsrq: -10,
+      lteSinr: 165, // 0.1 dB OEM format => 16.5 dB
+    },
+    cells: [
+      {
+        // SIM 1 (Telkomsel) appears FIRST in getAllCellInfo()!
+        type: 'LTE',
+        registered: true,
+        band: 40,
+        arfcn: 38750,
+        pci: 88,
+        ci: 100001,
+        tac: 31402,
+        bandwidthKhz: 20000,
+        rsrp: -105,
+        rsrq: -14,
+        sinr: null,
+        rssi: null,
+        cqi: null,
+        timingAdvance: null,
+        mcc: '510',
+        mnc: '10',
+        operatorAlpha: 'Telkomsel',
+      },
+      {
+        // SIM 2 (XL) appears SECOND with CellInfo.sinr = null (UNAVAILABLE on OEM)
+        type: 'LTE',
+        registered: true,
+        band: 3,
+        arfcn: 1850,
+        pci: 214,
+        ci: 200002,
+        tac: 12044,
+        bandwidthKhz: 20000,
+        rsrp: -89,
+        rsrq: -10,
+        sinr: null,
+        rssi: -64,
+        cqi: 12,
+        timingAdvance: 4,
+        mcc: '510',
+        mnc: '11',
+        operatorAlpha: 'XL',
+      },
+    ],
+    timestampMs: 1735689600000,
+  };
+
+  const parsed = parseNativeRadioSnapshot(dualSimSnap);
+  assert.equal(parsed.operatorName, 'XL');
+  assert.equal(parsed.frame.carriers[0].bandId, 'B3');
+  assert.equal(parsed.frame.carriers[0].pci, 214);
+  assert.equal(parsed.sinrAvailable, true);
+  assert.equal(parsed.frame.point.sinr, 16.5);
+  assert.equal(parsed.frame.carriers[0].sinr, 16.5);
+});
+
+test('parseNativeRadioSnapshot marks sinrAvailable=false instead of faking 0 dB when modem reports UNAVAILABLE', () => {
+  const noSinrSnap: NativeRadioSnapshot = {
+    granted: true,
+    activeSubId: 2,
+    simSlot: 2,
+    sims: [],
+    operatorName: 'XL',
+    networkOperatorNumeric: '51011',
+    dataNetworkType: 'LTE',
+    overrideNetworkType: 'NONE',
+    isUsingCarrierAggregation: false,
+    cellBandwidthsKhz: [15000],
+    nrState: 'NONE',
+    liveSignalStrength: { lteSinr: null },
+    cells: [
+      {
+        type: 'LTE',
+        registered: true,
+        band: 1,
+        arfcn: 500,
+        pci: 301,
+        ci: 50001,
+        tac: 1200,
+        bandwidthKhz: 15000,
+        rsrp: -96,
+        rsrq: -11,
+        sinr: null,
+        rssi: -70,
+        cqi: null,
+        timingAdvance: null,
+        mcc: '510',
+        mnc: '11',
+        operatorAlpha: 'XL',
+      },
+    ],
+    timestampMs: 1735689600000,
+  };
+
+  const parsed = parseNativeRadioSnapshot(noSinrSnap);
+  assert.equal(parsed.sinrAvailable, false);
+  assert.equal(parsed.frame.point.sinrAvailable, false);
+  assert.equal(parsed.frame.carriers[0].sinrAvailable, false);
+});

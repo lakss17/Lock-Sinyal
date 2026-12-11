@@ -105,10 +105,13 @@ export function MonitorView({
   onNavigateTab,
 }: MonitorViewProps) {
   const hasRealReading = Boolean(frame && (!isNativeApk || nativeGranted));
+  const isSinrAvailable = Boolean(
+    hasRealReading && frame && frame.point.sinrAvailable !== false
+  );
 
   const rsrpClass = frame ? classifySignalMetric('rsrp', frame.point.rsrp) : null;
   const rsrqClass = frame ? classifySignalMetric('rsrq', frame.point.rsrq) : null;
-  const sinrClass = frame ? classifySignalMetric('sinr', frame.point.sinr) : null;
+  const sinrClass = frame && isSinrAvailable ? classifySignalMetric('sinr', frame.point.sinr) : null;
 
   const rsrpStyle = rsrpClass ? getLevelStyles(rsrpClass.level) : null;
   const rsrqStyle = rsrqClass ? getLevelStyles(rsrqClass.level) : null;
@@ -465,28 +468,34 @@ export function MonitorView({
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">SINR</span>
             <span className={`text-xs font-semibold ${sinrStyle?.text ?? 'text-slate-400'}`}>
-              {hasRealReading && sinrClass ? sinrClass.label : '-'}
+              {isSinrAvailable && sinrClass ? sinrClass.label : hasRealReading ? 'N/A' : '-'}
             </span>
           </div>
           <div className="mt-2 flex items-baseline">
             <span className="text-2xl sm:text-3xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-50">
-              {hasRealReading && frame
+              {isSinrAvailable && frame
                 ? frame.point.sinr > 0
                   ? `+${frame.point.sinr.toFixed(1)}`
                   : frame.point.sinr.toFixed(1)
-                : '--'}
+                : hasRealReading
+                  ? 'N/A'
+                  : '--'}
             </span>
-            <span className="ml-1.5 text-xs font-mono text-slate-500 dark:text-slate-400">dB</span>
+            {isSinrAvailable && (
+              <span className="ml-1.5 text-xs font-mono text-slate-500 dark:text-slate-400">dB</span>
+            )}
           </div>
           <div className="mt-3 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
             <div
               className={`h-full rounded-full transition-all duration-200 ${sinrStyle?.bar ?? 'bg-slate-300'}`}
-              style={{ width: `${hasRealReading && sinrClass ? sinrClass.percent : 0}%` }}
+              style={{ width: `${isSinrAvailable && sinrClass ? sinrClass.percent : 0}%` }}
             />
           </div>
           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {isNativeApk
-              ? `Status: ${displayNetworkBadge}`
+              ? isSinrAvailable
+                ? `Status: ${displayNetworkBadge}`
+                : 'Belum dikirim modem (SIM standby)'
               : `${config.mimo} MIMO · ${config.modulation}`}
           </p>
         </div>
@@ -646,7 +655,8 @@ export function MonitorView({
                               : `${carrier.rsrp} dBm`}
                           </td>
                           <td className="py-3 pl-3 text-right">
-                            {carrier.bandId === 'SCC' && carrier.arfcn === 0
+                            {carrier.sinrAvailable === false ||
+                            (carrier.bandId === 'SCC' && carrier.arfcn === 0)
                               ? '-'
                               : `${carrier.sinr > 0 ? `+${carrier.sinr}` : carrier.sinr} dB`}
                           </td>
@@ -878,7 +888,11 @@ export function MonitorView({
                     </td>
                     <td className="py-2.5 px-3">{log.rsrp} dBm</td>
                     <td className="py-2.5 px-3">{log.rsrq} dB</td>
-                    <td className="py-2.5 px-3">{log.sinr > 0 ? `+${log.sinr}` : log.sinr} dB</td>
+                    <td className="py-2.5 px-3">
+                      {log.sinrAvailable === false
+                        ? 'N/A'
+                        : `${log.sinr > 0 ? `+${log.sinr}` : log.sinr} dB`}
+                    </td>
                     <td className="py-2.5 pl-3 text-right">
                       {log.estDlMbps} / {log.estUlMbps} Mbps
                     </td>

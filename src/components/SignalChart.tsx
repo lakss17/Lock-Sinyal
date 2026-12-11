@@ -44,9 +44,13 @@ export function SignalChart({ history }: SignalChartProps) {
     .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i, history.length).toFixed(1)} ${mapRsrpY(pt.rsrp).toFixed(1)}`)
     .join(' ');
 
-  const sinrPath = history
-    .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i, history.length).toFixed(1)} ${mapSinrY(pt.sinr).toFixed(1)}`)
-    .join(' ');
+  const hasAnySinr = history.some((pt) => pt.sinrAvailable !== false);
+
+  const sinrPath = hasAnySinr
+    ? history
+        .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i, history.length).toFixed(1)} ${mapSinrY(pt.sinr).toFixed(1)}`)
+        .join(' ')
+    : '';
 
   const rsrpAreaPath =
     history.length > 1
@@ -84,7 +88,7 @@ export function SignalChart({ history }: SignalChartProps) {
               {activePoint.rsrp} dBm
             </span>
             <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-              SINR {activePoint.sinr} dB
+              {activePoint.sinrAvailable === false ? 'SINR N/A' : `SINR ${activePoint.sinr} dB`}
             </span>
             <span>RSRQ {activePoint.rsrq} dB</span>
           </div>
@@ -195,13 +199,15 @@ export function SignalChart({ history }: SignalChartProps) {
                 className="fill-blue-600 dark:fill-blue-400 stroke-white dark:stroke-slate-950"
                 strokeWidth="1.5"
               />
-              <circle
-                cx={mapX(activeIndex, history.length)}
-                cy={mapSinrY(activePoint.sinr)}
-                r="3.5"
-                className="fill-emerald-600 dark:fill-emerald-400 stroke-white dark:stroke-slate-950"
-                strokeWidth="1.5"
-              />
+              {activePoint.sinrAvailable !== false && (
+                <circle
+                  cx={mapX(activeIndex, history.length)}
+                  cy={mapSinrY(activePoint.sinr)}
+                  r="3.5"
+                  className="fill-emerald-600 dark:fill-emerald-400 stroke-white dark:stroke-slate-950"
+                  strokeWidth="1.5"
+                />
+              )}
             </g>
           )}
 

@@ -33,6 +33,18 @@ export interface NativeCellRecord {
   operatorAlpha: string | null;
 }
 
+export interface NativeLiveSignalStrength {
+  lteRsrp?: number | null;
+  lteRsrq?: number | null;
+  lteSinr?: number | null;
+  lteRssi?: number | null;
+  lteCqi?: number | null;
+  lteTa?: number | null;
+  nrRsrp?: number | null;
+  nrRsrq?: number | null;
+  nrSinr?: number | null;
+}
+
 export interface NativeRadioSnapshot {
   granted: boolean;
   activeSubId: number;
@@ -45,6 +57,7 @@ export interface NativeRadioSnapshot {
   isUsingCarrierAggregation: boolean;
   cellBandwidthsKhz: number[];
   nrState: string; // "NONE", "RESTRICTED", "NOT_RESTRICTED", "CONNECTED"
+  liveSignalStrength?: NativeLiveSignalStrength | null;
   cells: NativeCellRecord[];
   rootDumpsysCA?: string | null;
   timestampMs: number;
@@ -57,6 +70,7 @@ export interface ParsedNativeRadioState {
   caSummary: string; // e.g. "2CA (B3 20 MHz + B1 15 MHz)" or "Single Carrier (B3 · 20 MHz)"
   totalBandwidthMHz: number;
   isCaActive: boolean;
+  sinrAvailable: boolean;
   frame: TelemetryFrame;
 }
 
@@ -264,6 +278,19 @@ export function parseRootDumpsysCarriers(dumpsysText: string | null | undefined)
   }));
 }
 
+export function normalizeOptionalSinr(raw: number | null | undefined): number | null {
+  if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
+  if (raw < -200 || raw > 300) return null;
+  return Math.abs(raw) > 35 ? Number((raw / 10).toFixed(1)) : raw;
+}
+
+function extractRootDumpsysSinr(dumpsysText: string | null | undefined): number | null {
+  if (!dumpsysText) return null;
+  const m = /(?:rssnr|ssSinr|csiSinr)=(-?\d+)/.exec(dumpsysText);
+  if (!m) return null;
+  return normalizeOptionalSinr(Number(m[1]));
+}
+
 /**
  * Convert a raw NativeRadioSnapshot from Android TelephonyManager into
  * an exact, honest NetMonster-style ParsedNativeRadioState (ZERO dummy data!).
@@ -271,27 +298,75 @@ export function parseRootDumpsysCarriers(dumpsysText: string | null | undefined)
 export function parseNativeRadioSnapshot(
   snapshot: NativeRadioSnapshot
 ): ParsedNativeRadioState {
+  const activeSim = snapshot.sims.find((s) => s.subscriptionId === snapshot.activeSubId);
+  const plmnFromSim = activeSim ? `${activeSim.mcc}${activeSim.mnc}` : '';
+  const targetPlmn = (snapshot.networkOperatorNumeric || plmnFromSim).replace(/[^0-9]/g, '');
+
+  const matchesTargetPlmn = (c: NativeCellRecord): boolean => {
+    if (!targetPlmn || !c.mcc || !c.mnc) return false;
+    return `${c.mcc}${c.mnc}`.replace(/[^0-9]/g, '') === targetPlmn;
+  };
+
   const registeredCells = snapshot.cells.filter((c) => c.registered);
   const neighborRaw = snapshot.cells.filter((c) => !c.registered);
 
+  // On Dual-SIM Android phones, getAllCellInfo() often returns registered cells from BOTH SIMs.
+  // Always prioritize registered cells matching the selected SIM's PLMN first!
+  const simRegistered = targetPlmn
+    ? registeredCells.filter(matchesTargetPlmn)
+    : [];
+  const primaryPool = simRegistered.length > 0 ? simRegistered : registeredCells;
+
   const primaryCell =
-    registeredCells.find((c) => c.type === 'LTE' || c.type === 'NR') ??
-    registeredCells[0] ??
+    primaryPool.find((c) => c.type === 'LTE' || c.type === 'NR') ??
+    primaryPool[0] ??
     null;
 
-  const secondaryNrCell = registeredCells.find(
+  const secondaryNrCell = primaryPool.find(
     (c) => c.type === 'NR' && c !== primaryCell
   );
 
-  // Resolve real operator name from active SIM or CellIdentity
-  const activeSim = snapshot.sims.find((s) => s.subscriptionId === snapshot.activeSubId);
-  const plmnFromSim = activeSim ? `${activeSim.mcc}${activeSim.mnc}` : '';
   const plmnFromCell =
     primaryCell?.mcc && primaryCell?.mnc ? `${primaryCell.mcc}${primaryCell.mnc}` : '';
   const operator = resolveOperatorName(
     snapshot.operatorName || activeSim?.carrierName || primaryCell?.operatorAlpha,
     snapshot.networkOperatorNumeric || plmnFromSim || plmnFromCell
   );
+
+  // Per-SIM live SignalStrength from TelephonyManager.getSignalStrength()
+  const live = snapshot.liveSignalStrength ?? null;
+  const isPrimaryNr = primaryCell?.type === 'NR';
+
+  const livePrimarySinr = normalizeOptionalSinr(isPrimaryNr ? live?.nrSinr : live?.lteSinr);
+  const cellPrimarySinr = normalizeOptionalSinr(primaryCell?.sinr);
+  const rootDumpsysSinr = extractRootDumpsysSinr(snapshot.rootDumpsysCA);
+
+  // Prefer per-SIM liveSignalStrength when available (fixes OEMs returning UNAVAILABLE or stale 0 in CellInfo)
+  let resolvedPrimarySinr: number | null = null;
+  if (livePrimarySinr !== null && (cellPrimarySinr === null || cellPrimarySinr === 0 || livePrimarySinr !== 0)) {
+    resolvedPrimarySinr = livePrimarySinr;
+  } else if (cellPrimarySinr !== null) {
+    resolvedPrimarySinr = cellPrimarySinr;
+  } else if (rootDumpsysSinr !== null) {
+    resolvedPrimarySinr = rootDumpsysSinr;
+  }
+  const sinrAvailable = resolvedPrimarySinr !== null;
+  const primarySinrValue = resolvedPrimarySinr ?? 0;
+
+  const primaryRsrp =
+    primaryCell?.rsrp ??
+    (isPrimaryNr ? live?.nrRsrp : live?.lteRsrp) ??
+    live?.lteRsrp ??
+    -120;
+  const primaryRsrq =
+    primaryCell?.rsrq ??
+    (isPrimaryNr ? live?.nrRsrq : live?.lteRsrq) ??
+    live?.lteRsrq ??
+    -15;
+  const primaryRssi =
+    primaryCell?.rssi ?? live?.lteRssi ?? Math.round(primaryRsrp + 24);
+  const primaryCqi = primaryCell?.cqi ?? live?.lteCqi ?? 0;
+  const primaryTa = primaryCell?.timingAdvance ?? live?.lteTa ?? 0;
 
   // Determine REAL network generation & CA state
   const bandwidthsMHz = snapshot.cellBandwidthsKhz
@@ -320,16 +395,14 @@ export function parseNativeRadioSnapshot(
 
   const carriers: ActiveCarrierTelemetry[] = [];
 
-  const normalizeSinr = (raw: number | null | undefined): number => {
-    if (raw === null || raw === undefined) return 0;
-    return Math.abs(raw) > 35 ? Number((raw / 10).toFixed(1)) : raw;
-  };
-
   if (rootCarriers.length > 0) {
     for (const rc of rootCarriers) {
-      const matchingCell = registeredCells.find(
+      const matchingCell = primaryPool.find(
         (c) => c.pci === rc.pci && c.arfcn === rc.arfcn
       );
+      const cSinr =
+        normalizeOptionalSinr(matchingCell?.sinr) ??
+        (rc.role === 'PCC' ? resolvedPrimarySinr : null);
       carriers.push({
         role: rc.role,
         bandId: rc.bandId,
@@ -339,9 +412,10 @@ export function parseNativeRadioSnapshot(
         arfcn: rc.arfcn,
         pci: rc.pci,
         bandwidthMHz: rc.bandwidthMHz,
-        rsrp: matchingCell?.rsrp ?? primaryCell?.rsrp ?? -120,
-        rsrq: matchingCell?.rsrq ?? primaryCell?.rsrq ?? -15,
-        sinr: normalizeSinr(matchingCell?.sinr ?? primaryCell?.sinr),
+        rsrp: matchingCell?.rsrp ?? primaryRsrp,
+        rsrq: matchingCell?.rsrq ?? primaryRsrq,
+        sinr: cSinr ?? 0,
+        sinrAvailable: cSinr !== null,
         mimo: '2x2',
         modulation: '64QAM',
       });
@@ -363,9 +437,10 @@ export function parseNativeRadioSnapshot(
       arfcn: primaryCell.arfcn ?? 0,
       pci: primaryCell.pci ?? 0,
       bandwidthMHz: pBw,
-      rsrp: primaryCell.rsrp ?? -120,
-      rsrq: primaryCell.rsrq ?? -15,
-      sinr: normalizeSinr(primaryCell.sinr),
+      rsrp: primaryRsrp,
+      rsrq: primaryRsrq,
+      sinr: primarySinrValue,
+      sinrAvailable,
       mimo: '2x2',
       modulation: '64QAM',
     });
@@ -384,6 +459,8 @@ export function parseNativeRadioSnapshot(
       const nrBw =
         bandwidthsMHz[1] ??
         (secondaryNrCell.bandwidthKhz ? Math.round(secondaryNrCell.bandwidthKhz / 1000) : 0);
+      const nrSinr =
+        normalizeOptionalSinr(live?.nrSinr) ?? normalizeOptionalSinr(secondaryNrCell.sinr);
       carriers.push({
         role: roles[sccIdx++],
         bandId: nrInfo.bandId,
@@ -393,9 +470,10 @@ export function parseNativeRadioSnapshot(
         arfcn: secondaryNrCell.arfcn ?? 0,
         pci: secondaryNrCell.pci ?? 0,
         bandwidthMHz: nrBw,
-        rsrp: secondaryNrCell.rsrp ?? -120,
-        rsrq: secondaryNrCell.rsrq ?? -15,
-        sinr: normalizeSinr(secondaryNrCell.sinr),
+        rsrp: secondaryNrCell.rsrp ?? live?.nrRsrp ?? -120,
+        rsrq: secondaryNrCell.rsrq ?? live?.nrRsrq ?? -15,
+        sinr: nrSinr ?? 0,
+        sinrAvailable: nrSinr !== null,
         mimo: '2x2',
         modulation: '64QAM',
       });
@@ -418,6 +496,7 @@ export function parseNativeRadioSnapshot(
           candidateNeighbor.band,
           candidateNeighbor.arfcn
         );
+        const nSinr = normalizeOptionalSinr(candidateNeighbor.sinr);
         usedBands.add(nInfo.bandId);
         carriers.push({
           role: roles[sccIdx++],
@@ -428,9 +507,10 @@ export function parseNativeRadioSnapshot(
           arfcn: candidateNeighbor.arfcn ?? 0,
           pci: candidateNeighbor.pci ?? 0,
           bandwidthMHz: bandwidthsMHz[i],
-          rsrp: candidateNeighbor.rsrp ?? primaryCell.rsrp ?? -120,
+          rsrp: candidateNeighbor.rsrp ?? primaryRsrp,
           rsrq: candidateNeighbor.rsrq ?? -15,
-          sinr: normalizeSinr(candidateNeighbor.sinr),
+          sinr: nSinr ?? 0,
+          sinrAvailable: nSinr !== null,
           mimo: '2x2',
           modulation: '64QAM',
         });
@@ -444,9 +524,10 @@ export function parseNativeRadioSnapshot(
           arfcn: 0,
           pci: 0,
           bandwidthMHz: bandwidthsMHz[i],
-          rsrp: primaryCell.rsrp ?? -120,
-          rsrq: primaryCell.rsrq ?? -15,
-          sinr: normalizeSinr(primaryCell.sinr),
+          rsrp: primaryRsrp,
+          rsrq: primaryRsrq,
+          sinr: primarySinrValue,
+          sinrAvailable: false,
           mimo: '2x2',
           modulation: '64QAM',
         });
@@ -502,18 +583,20 @@ export function parseNativeRadioSnapshot(
     String(date.getSeconds()).padStart(2, '0'),
   ].join(':');
 
-  const rsrp = primaryCell?.rsrp ?? -120;
-  const rsrq = primaryCell?.rsrq ?? -15;
-  const sinr = normalizeSinr(primaryCell?.sinr);
-  const rssi = primaryCell?.rssi ?? Math.round(rsrp + 24);
-  const cqi = primaryCell?.cqi ?? 0;
-  const ta = primaryCell?.timingAdvance ?? 0;
+  const rsrp = primaryRsrp;
+  const rsrq = primaryRsrq;
+  const sinr = primarySinrValue;
+  const rssi = primaryRssi;
+  const cqi = primaryCqi;
+  const ta = primaryTa;
 
-  // Estimate link capacity from real bandwidth + real SINR
+  // Estimate link capacity from real bandwidth + real SINR (or RSRP quality fallback if SINR unavailable)
   const effBw = totalBandwidthMHz > 0 ? totalBandwidthMHz : 10;
-  const sinrFactor = Math.max(0.15, Math.min(0.85, 0.3 + (sinr + 5) * 0.02));
-  const estDlMbps = Number((effBw * 9.5 * sinrFactor).toFixed(1));
-  const estUlMbps = Number((effBw * 2.2 * sinrFactor).toFixed(1));
+  const qualityFactor = sinrAvailable
+    ? Math.max(0.15, Math.min(0.85, 0.3 + (sinr + 5) * 0.02))
+    : Math.max(0.15, Math.min(0.75, 0.25 + ((rsrp + 120) / 55) * 0.5));
+  const estDlMbps = Number((effBw * 9.5 * qualityFactor).toFixed(1));
+  const estUlMbps = Number((effBw * 2.2 * qualityFactor).toFixed(1));
 
   const neighbors: NeighborCell[] = neighborRaw
     .filter((n) => n.rsrp !== null || n.pci !== null)
@@ -538,6 +621,7 @@ export function parseNativeRadioSnapshot(
       rsrp,
       rsrq,
       sinr,
+      sinrAvailable,
       rssi,
       cqi,
       timingAdvance: ta,
@@ -566,6 +650,7 @@ export function parseNativeRadioSnapshot(
     caSummary,
     totalBandwidthMHz,
     isCaActive: isLteCa || is5gNsa || carriers.length > 1,
+    sinrAvailable,
     frame,
   };
 }

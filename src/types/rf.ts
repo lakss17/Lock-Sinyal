@@ -85,6 +85,7 @@ export interface ActiveCarrierTelemetry {
   rsrp: number;
   rsrq: number;
   sinr: number;
+  sinrAvailable?: boolean;
   mimo: MimoMode;
   modulation: ModulationScheme;
 }
@@ -105,6 +106,7 @@ export interface SignalPoint {
   rsrp: number;
   rsrq: number;
   sinr: number;
+  sinrAvailable?: boolean;
   rssi: number;
   cqi: number;
   timingAdvance: number;

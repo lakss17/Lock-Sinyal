@@ -22,6 +22,7 @@ import android.telephony.CellSignalStrengthLte;
 import android.telephony.CellSignalStrengthNr;
 import android.telephony.CellSignalStrengthWcdma;
 import android.telephony.ServiceState;
+import android.telephony.SignalStrength;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
@@ -67,8 +68,10 @@ public class RadioMonitorPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private volatile String latestOverrideNetworkType = "NONE";
-    private volatile int registeredDisplayInfoSubId = -1;
-    private Object activeDisplayCallback = null;
+    private volatile SignalStrength latestSignalStrength = null;
+    private volatile int registeredCallbackSubId = -1;
+    private TelephonyManager registeredCallbackTm = null;
+    private Object activeTelephonyCallback = null;
 
     private boolean hasRadioPermissions() {
         Context ctx = getContext();
@@ -109,40 +112,53 @@ public class RadioMonitorPlugin extends Plugin {
     }
 
     @SuppressLint("MissingPermission")
-    private void ensureDisplayInfoListener(TelephonyManager tm, int subId) {
+    private synchronized void ensureTelephonyCallbacks(TelephonyManager tm, int subId) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             return;
         }
-        if (registeredDisplayInfoSubId == subId && activeDisplayCallback != null) {
+        if (registeredCallbackSubId == subId && activeTelephonyCallback != null) {
             return;
         }
         try {
-            unregisterDisplayInfoListener(tm);
-            DisplayInfoCallbackS cb = new DisplayInfoCallbackS();
+            unregisterTelephonyCallbacks();
+            RadioStateCallbackS cb = new RadioStateCallbackS();
             tm.registerTelephonyCallback(executor, cb);
-            activeDisplayCallback = cb;
-            registeredDisplayInfoSubId = subId;
+            activeTelephonyCallback = cb;
+            registeredCallbackTm = tm;
+            registeredCallbackSubId = subId;
         } catch (Exception ignored) {
-            // Device OEM may restrict DisplayInfo callback; ServiceState fallback handles it
+            // Device OEM may restrict callback; direct tm.getSignalStrength() fallback handles it
         }
     }
 
     @RequiresApi(api = Build.VERSION_CODES.S)
-    private void unregisterDisplayInfoListener(TelephonyManager tm) {
-        if (activeDisplayCallback instanceof TelephonyCallback) {
+    private synchronized void unregisterTelephonyCallbacks() {
+        if (registeredCallbackTm != null && activeTelephonyCallback instanceof TelephonyCallback) {
             try {
-                tm.unregisterTelephonyCallback((TelephonyCallback) activeDisplayCallback);
+                registeredCallbackTm.unregisterTelephonyCallback(
+                    (TelephonyCallback) activeTelephonyCallback
+                );
             } catch (Exception ignored) {}
         }
-        activeDisplayCallback = null;
-        registeredDisplayInfoSubId = -1;
+        activeTelephonyCallback = null;
+        registeredCallbackTm = null;
+        registeredCallbackSubId = -1;
         latestOverrideNetworkType = "NONE";
+        latestSignalStrength = null;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            unregisterTelephonyCallbacks();
+        }
+        super.handleOnDestroy();
     }
 
     @RequiresApi(api = Build.VERSION_CODES.S)
-    private class DisplayInfoCallbackS
+    private class RadioStateCallbackS
         extends TelephonyCallback
-        implements TelephonyCallback.DisplayInfoListener {
+        implements TelephonyCallback.DisplayInfoListener, TelephonyCallback.SignalStrengthsListener {
 
         @Override
         public void onDisplayInfoChanged(@NonNull TelephonyDisplayInfo displayInfo) {
@@ -164,6 +180,11 @@ public class RadioMonitorPlugin extends Plugin {
                     latestOverrideNetworkType = "NONE";
                     break;
             }
+        }
+
+        @Override
+        public void onSignalStrengthsChanged(@NonNull SignalStrength signalStrength) {
+            latestSignalStrength = signalStrength;
         }
     }
 
@@ -259,7 +280,7 @@ public class RadioMonitorPlugin extends Plugin {
             } catch (Exception ignored) {}
         }
 
-        ensureDisplayInfoListener(tm, targetSubId);
+        ensureTelephonyCallbacks(tm, targetSubId);
 
         final TelephonyManager finalTm = tm;
         final int finalSubId = targetSubId;
@@ -419,6 +440,9 @@ public class RadioMonitorPlugin extends Plugin {
         ret.put("cellBandwidthsKhz", bwArray);
         ret.put("nrState", nrState);
 
+        // Read live per-SIM SignalStrength (crucial on OEMs where CellInfo.getRssnr() returns UNAVAILABLE)
+        ret.put("liveSignalStrength", readLiveSignalStrength(tm));
+
         // Convert real CellInfo list
         JSArray cellsArray = new JSArray();
         if (cellInfoList != null) {
@@ -433,13 +457,115 @@ public class RadioMonitorPlugin extends Plugin {
 
         if (includeRootDumpsys) {
             String dumpsys = runSuCapture(
-                "dumpsys telephony.registry | grep -E 'mPhysicalChannelConfigs|PhysicalChannelConfig' | head -n 6",
+                "dumpsys telephony.registry | grep -E 'mPhysicalChannelConfigs|PhysicalChannelConfig|mSignalStrength' | head -n 10",
                 4
             );
             ret.put("rootDumpsysCA", dumpsys);
         }
 
         call.resolve(ret);
+    }
+
+    @SuppressLint("MissingPermission")
+    private JSObject readLiveSignalStrength(TelephonyManager tm) {
+        JSObject obj = new JSObject();
+        SignalStrength sig = null;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                sig = tm.getSignalStrength();
+            }
+        } catch (Exception ignored) {}
+        if (sig == null) {
+            sig = latestSignalStrength;
+        }
+        if (sig == null) {
+            return obj;
+        }
+
+        boolean foundLte = false;
+        boolean foundNr = false;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                List<CellSignalStrengthLte> lteList = sig.getCellSignalStrengths(
+                    CellSignalStrengthLte.class
+                );
+                if (lteList != null && !lteList.isEmpty()) {
+                    CellSignalStrengthLte lte = lteList.get(0);
+                    foundLte = true;
+                    putValidInt(obj, "lteRsrp", lte.getRsrp());
+                    putValidInt(obj, "lteRsrq", lte.getRsrq());
+                    putValidSinr(obj, "lteSinr", lte.getRssnr());
+                    putValidInt(obj, "lteRssi", lte.getRssi());
+                    putValidInt(obj, "lteCqi", lte.getCqi());
+                    putValidInt(obj, "lteTa", lte.getTimingAdvance());
+                }
+            } catch (Exception ignored) {}
+
+            try {
+                List<CellSignalStrengthNr> nrList = sig.getCellSignalStrengths(
+                    CellSignalStrengthNr.class
+                );
+                if (nrList != null && !nrList.isEmpty()) {
+                    CellSignalStrengthNr nr = nrList.get(0);
+                    foundNr = true;
+                    int rsrp = nr.getSsRsrp();
+                    if (rsrp == CellInfo.UNAVAILABLE) rsrp = nr.getCsiRsrp();
+                    int rsrq = nr.getSsRsrq();
+                    if (rsrq == CellInfo.UNAVAILABLE) rsrq = nr.getCsiRsrq();
+                    int sinr = nr.getSsSinr();
+                    if (sinr == CellInfo.UNAVAILABLE) sinr = nr.getCsiSinr();
+                    putValidInt(obj, "nrRsrp", rsrp);
+                    putValidInt(obj, "nrRsrq", rsrq);
+                    putValidSinr(obj, "nrSinr", sinr);
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Fallback parse from SignalStrength.toString() (handles API 28 & OEMs hiding rssnr in CellInfo)
+        try {
+            String raw = sig.toString();
+            if (!foundLte || obj.isNull("lteSinr")) {
+                Integer parsedRssnr = extractIntRegex(raw, "rssnr=(-?\\d+)");
+                if (parsedRssnr != null && isValidSinr(parsedRssnr)) {
+                    obj.put("lteSinr", parsedRssnr);
+                }
+            }
+            if (!foundLte || obj.isNull("lteRsrp")) {
+                Integer parsedRsrp = extractIntRegex(raw, "\\brsrp=(-?\\d+)");
+                if (parsedRsrp != null && parsedRsrp >= -140 && parsedRsrp <= -40) {
+                    obj.put("lteRsrp", parsedRsrp);
+                }
+            }
+            if (!foundLte || obj.isNull("lteRsrq")) {
+                Integer parsedRsrq = extractIntRegex(raw, "\\brsrq=(-?\\d+)");
+                if (parsedRsrq != null && parsedRsrq >= -34 && parsedRsrq <= 3) {
+                    obj.put("lteRsrq", parsedRsrq);
+                }
+            }
+            if (!foundNr || obj.isNull("nrSinr")) {
+                Integer parsedNrSinr = extractIntRegex(raw, "ssSinr=(-?\\d+)");
+                if (parsedNrSinr == null) {
+                    parsedNrSinr = extractIntRegex(raw, "csiSinr=(-?\\d+)");
+                }
+                if (parsedNrSinr != null && isValidSinr(parsedNrSinr)) {
+                    obj.put("nrSinr", parsedNrSinr);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        return obj;
+    }
+
+    private Integer extractIntRegex(String text, String pattern) {
+        if (text == null) return null;
+        Matcher m = Pattern.compile(pattern).matcher(text);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
     }
 
     private JSObject serializeCellInfo(CellInfo cellInfo) {
@@ -484,7 +610,7 @@ public class RadioMonitorPlugin extends Plugin {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 putValidInt(obj, "rsrp", ss.getRsrp());
                 putValidInt(obj, "rsrq", ss.getRsrq());
-                putValidInt(obj, "sinr", ss.getRssnr());
+                putValidSinr(obj, "sinr", ss.getRssnr());
                 putValidInt(obj, "cqi", ss.getCqi());
             } else {
                 putValidInt(obj, "rsrp", ss.getDbm());
@@ -540,7 +666,7 @@ public class RadioMonitorPlugin extends Plugin {
 
             putValidInt(obj, "rsrp", rsrp);
             putValidInt(obj, "rsrq", rsrq);
-            putValidInt(obj, "sinr", sinr);
+            putValidSinr(obj, "sinr", sinr);
             obj.put("rssi", JSONObject.NULL);
             obj.put("cqi", JSONObject.NULL);
             obj.put("timingAdvance", JSONObject.NULL);
@@ -604,6 +730,26 @@ public class RadioMonitorPlugin extends Plugin {
         }
 
         return null;
+    }
+
+    private boolean isValidSinr(int value) {
+        if (
+            value == Integer.MAX_VALUE ||
+            value == Integer.MIN_VALUE ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && value == CellInfo.UNAVAILABLE)
+        ) {
+            return false;
+        }
+        // Valid 3GPP RSSNR / NR-SINR in 1 dB (-20..30) or 0.1 dB (-200..300) scale
+        return value >= -200 && value <= 300;
+    }
+
+    private void putValidSinr(JSObject obj, String key, int value) {
+        if (isValidSinr(value)) {
+            obj.put(key, value);
+        } else {
+            obj.put(key, JSONObject.NULL);
+        }
     }
 
     private void putValidInt(JSObject obj, String key, int value) {
