@@ -1,0 +1,6 @@
+{
+  "name": "SinyalLock",
+  "description": "Aplikasi Android untuk mengatur Carrier Aggregation (CA) 4G LTE dan 5G NR, lock band, dan monitoring sinyal RF lengkap dengan mode Root dan Non-Root.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
