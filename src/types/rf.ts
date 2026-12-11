@@ -14,7 +14,7 @@ export type MimoMode = '2x2' | '4x4';
 
 export type ModulationScheme = '64QAM' | '256QAM';
 
-export type AppTab = 'monitor' | 'bands' | 'ca' | 'execute';
+export type AppTab = 'monitor' | 'bands' | 'ca' | 'speedtest' | 'execute';
 
 export interface BandSpec {
   id: string;
@@ -162,3 +162,41 @@ export interface CommandBlock {
   requiresRoot: boolean;
   dialCode?: string;
 }
+
+export type SpeedtestPhase =
+  | 'idle'
+  | 'ping'
+  | 'download'
+  | 'upload'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export type SpeedtestProfile = 'quick' | 'standard' | 'intensive';
+
+export interface SpeedtestSample {
+  elapsedMs: number;
+  mbps: number;
+  phase: 'download' | 'upload';
+}
+
+export interface SpeedtestResult {
+  id: string;
+  timestamp: string;
+  epochMs: number;
+  pingMs: number;
+  jitterMs: number;
+  downloadMbps: number;
+  uploadMbps: number;
+  dataUsedMB: number;
+  serverLabel: string;
+  profile: SpeedtestProfile;
+  operatorName: string;
+  caLabel: string;
+  pccBand: string;
+  rsrp: number | null;
+  sinr: number | null;
+  sinrAvailable: boolean;
+  simSlot: 1 | 2;
+}
+

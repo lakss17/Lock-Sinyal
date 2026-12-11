@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, Layers, Lock, Moon, Sun, Terminal } from 'lucide-react';
+import { Activity, Gauge, Layers, Lock, Moon, Sun, Terminal } from 'lucide-react';
 import { BAND_MAP, BUILTIN_PRESETS, LTE_BANDS, NR_BANDS } from './data/bands';
 import type {
   AccessMode,
@@ -12,6 +12,7 @@ import type {
   NetworkMode,
   SavedPreset,
   SignalPoint,
+  SpeedtestResult,
 } from './types/rf';
 import {
   buildExecutableRootScript,
@@ -28,12 +29,14 @@ import { getNativeRadioPlugin } from './utils/nativeRadio';
 import { MonitorView } from './components/MonitorView';
 import { BandLockView } from './components/BandLockView';
 import { CABuilderView } from './components/CABuilderView';
+import { SpeedtestView } from './components/SpeedtestView';
 import { ExecutionView } from './components/ExecutionView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 const STORAGE_CONFIG_KEY = 'sinyallock_config_v1';
 const STORAGE_PRESETS_KEY = 'sinyallock_custom_presets_v1';
 const STORAGE_LOGS_KEY = 'sinyallock_logs_v1';
+const STORAGE_SPEEDTESTS_KEY = 'sinyallock_speedtests_v1';
 const STORAGE_THEME_KEY = 'sinyallock_theme_v1';
 
 const DEFAULT_CONFIG: LockConfiguration = {
@@ -74,6 +77,7 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Activity }> = [
   { id: 'monitor', label: 'Monitor', icon: Activity },
   { id: 'bands', label: 'Lock Band', icon: Lock },
   { id: 'ca', label: 'Kombo CA', icon: Layers },
+  { id: 'speedtest', label: 'Speedtest', icon: Gauge },
   { id: 'execute', label: 'Eksekusi', icon: Terminal },
 ];
 
@@ -90,6 +94,9 @@ export default function App() {
   );
   const [savedLogs, setSavedLogs] = useState<SignalPoint[]>(() =>
     loadJson(STORAGE_LOGS_KEY, [])
+  );
+  const [speedtestResults, setSpeedtestResults] = useState<SpeedtestResult[]>(() =>
+    loadJson(STORAGE_SPEEDTESTS_KEY, [])
   );
   const [isDark, setIsDark] = useState<boolean>(() => {
     const stored = localStorage.getItem(STORAGE_THEME_KEY);
@@ -154,6 +161,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [savedLogs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_SPEEDTESTS_KEY, JSON.stringify(speedtestResults));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [speedtestResults]);
 
   // Read Android Chrome Network Information API when running in browser preview
   useEffect(() => {
@@ -800,6 +815,27 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'speedtest' && (
+          <SpeedtestView
+            config={config}
+            frame={activeFrame}
+            isNativeApk={isNativeApk}
+            results={speedtestResults}
+            onSaveResult={(result) =>
+              setSpeedtestResults((prev) => [result, ...prev].slice(0, 40))
+            }
+            onDeleteResult={(id) => {
+              setSpeedtestResults((prev) => prev.filter((item) => item.id !== id));
+              showNotice('Hasil speedtest dihapus dari riwayat.');
+            }}
+            onClearResults={() => {
+              setSpeedtestResults([]);
+              showNotice('Semua riwayat speedtest berhasil dihapus.');
+            }}
+            onNotify={showNotice}
+          />
+        )}
+
         {activeTab === 'execute' && (
           <ExecutionView
             config={config}
@@ -843,7 +879,7 @@ export default function App() {
         aria-label="Navigasi bawah seluler"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800"
       >
-        <div className="grid grid-cols-4 h-full">
+        <div className="grid grid-cols-5 h-full">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
