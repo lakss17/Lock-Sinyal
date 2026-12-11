@@ -1,15 +1,16 @@
-name: Build WebView Android APK
+name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ "main", "master" ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout Kode
+      - name: Checkout kode
         uses: actions/checkout@v4
 
       - name: Setup JDK 17
@@ -18,14 +19,14 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Beri Izin Eksekusi Gradle
+      - name: Beri izin eksekusi Gradle
         run: chmod +x gradlew
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      - name: Upload File APK
+      - name: Upload APK ke Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: aplikasi-webview
+          name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
