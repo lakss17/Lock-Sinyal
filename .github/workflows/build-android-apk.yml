@@ -1,3 +1,4 @@
+YAML
 name: Build Android APK
 
 on:
@@ -31,10 +32,8 @@ jobs:
 
       - name: Generate Project Android (Capacitor)
         run: |
-          if [ ! -d "node_modules/@capacitor/android" ]; then
-            CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version" 2>/dev/null || echo "latest")
-            npm install @capacitor/android@$CAP_VER --legacy-peer-deps
-          fi
+          CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version" 2>/dev/null || echo "latest")
+          npm install @capacitor/core@$CAP_VER @capacitor/cli@$CAP_VER @capacitor/android@$CAP_VER --legacy-peer-deps
           if [ ! -d "android" ]; then
             npx cap add android
           fi
