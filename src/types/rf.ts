@@ -14,7 +14,7 @@ export type MimoMode = '2x2' | '4x4';
 
 export type ModulationScheme = '64QAM' | '256QAM';
 
-export type AppTab = 'monitor' | 'bands' | 'ca' | 'speedtest' | 'execute';
+export type AppTab = 'monitor' | 'bands' | 'ca' | 'wifi' | 'speedtest' | 'execute';
 
 export interface BandSpec {
   id: string;
@@ -199,4 +199,49 @@ export interface SpeedtestResult {
   sinrAvailable: boolean;
   simSlot: 1 | 2;
 }
+
+export type WifiBand = '2.4GHz' | '5GHz' | '6GHz' | 'unknown';
+
+export type WifiBandFilter = 'all' | '2.4GHz' | '5GHz';
+
+export type WifiSecurityType = 'OPEN' | 'WEP' | 'WPA' | 'WPA2' | 'WPA3' | 'WPA2/WPA3';
+
+export interface WifiNetworkItem {
+  ssid: string;
+  bssid: string;
+  frequencyMHz: number;
+  channel: number;
+  band: WifiBand;
+  channelWidthMHz: number;
+  rssi: number;
+  security: WifiSecurityType;
+  capabilities: string;
+  wifiStandard: string;
+  isConnected: boolean;
+  isDualBandPeer: boolean;
+}
+
+export interface WifiConnectionStatus {
+  connected: boolean;
+  ssid: string;
+  bssid: string;
+  frequencyMHz: number;
+  channel: number;
+  band: WifiBand;
+  rssi: number;
+  linkSpeedMbps: number;
+  ipAddress: string;
+  wifiStandard: string;
+}
+
+export interface WifiScanSnapshot {
+  granted: boolean;
+  wifiEnabled: boolean;
+  is5GHzSupported: boolean;
+  throttled: boolean;
+  timestampMs: number;
+  connection: WifiConnectionStatus | null;
+  networks: WifiNetworkItem[];
+}
+
 

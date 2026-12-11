@@ -1,6 +1,16 @@
 import type { NativeRadioSnapshot } from './nativeParser';
+import type { RawNativeWifiScanPayload } from './wifiEngine';
 
-interface RadioMonitorNativePlugin {
+export interface NativeWifiConnectResult {
+  connected: boolean;
+  method?: 'specifier' | 'suggestion' | 'legacy';
+  ssid?: string;
+  bssid?: string;
+  statusCode?: number;
+  message?: string;
+}
+
+export interface RadioMonitorNativePlugin {
   checkRadioPermissions(): Promise<{ granted: boolean }>;
   requestRadioPermissions(): Promise<{ granted: boolean }>;
   getRadioSnapshot(options: {
@@ -14,6 +24,17 @@ interface RadioMonitorNativePlugin {
   executeRootCommand(options: {
     command: string;
   }): Promise<{ success: boolean; exitCode: number; output: string }>;
+  scanWifiNetworks?(options?: { activeScan?: boolean }): Promise<RawNativeWifiScanPayload>;
+  connectWifiNetwork?(options: {
+    ssid: string;
+    bssid?: string;
+    password?: string;
+    security?: string;
+    lockToBssid?: boolean;
+    mode?: 'direct' | 'suggestion';
+  }): Promise<NativeWifiConnectResult>;
+  disconnectWifiNetwork?(): Promise<{ disconnected: boolean }>;
+  openWifiSettings?(): Promise<{ opened: boolean }>;
 }
 
 interface CapacitorWindow extends Window {

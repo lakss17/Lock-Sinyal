@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, Gauge, Layers, Lock, Moon, Sun, Terminal } from 'lucide-react';
+import { Activity, Gauge, Lock, Moon, Sun, Terminal, Wifi } from 'lucide-react';
 import { BAND_MAP, BUILTIN_PRESETS, LTE_BANDS, NR_BANDS } from './data/bands';
 import type {
   AccessMode,
@@ -13,6 +13,9 @@ import type {
   SavedPreset,
   SignalPoint,
   SpeedtestResult,
+  WifiBandFilter,
+  WifiNetworkItem,
+  WifiScanSnapshot,
 } from './types/rf';
 import {
   buildExecutableRootScript,
@@ -26,9 +29,11 @@ import {
   type ParsedNativeRadioState,
 } from './utils/nativeParser';
 import { getNativeRadioPlugin } from './utils/nativeRadio';
+import { generatePreviewWifiSnapshot, parseNativeWifiScan } from './utils/wifiEngine';
 import { MonitorView } from './components/MonitorView';
 import { BandLockView } from './components/BandLockView';
 import { CABuilderView } from './components/CABuilderView';
+import { WifiManagerView } from './components/WifiManagerView';
 import { SpeedtestView } from './components/SpeedtestView';
 import { ExecutionView } from './components/ExecutionView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
@@ -37,6 +42,7 @@ const STORAGE_CONFIG_KEY = 'sinyallock_config_v1';
 const STORAGE_PRESETS_KEY = 'sinyallock_custom_presets_v1';
 const STORAGE_LOGS_KEY = 'sinyallock_logs_v1';
 const STORAGE_SPEEDTESTS_KEY = 'sinyallock_speedtests_v1';
+const STORAGE_WIFI_BAND_KEY = 'sinyallock_wifi_band_v1';
 const STORAGE_THEME_KEY = 'sinyallock_theme_v1';
 
 const DEFAULT_CONFIG: LockConfiguration = {
@@ -75,8 +81,8 @@ function loadJson<T>(key: string, fallback: T): T {
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Activity }> = [
   { id: 'monitor', label: 'Monitor', icon: Activity },
-  { id: 'bands', label: 'Lock Band', icon: Lock },
-  { id: 'ca', label: 'Kombo CA', icon: Layers },
+  { id: 'bands', label: 'Band & CA', icon: Lock },
+  { id: 'wifi', label: 'Wi-Fi', icon: Wifi },
   { id: 'speedtest', label: 'Speedtest', icon: Gauge },
   { id: 'execute', label: 'Eksekusi', icon: Terminal },
 ];
@@ -117,6 +123,21 @@ export default function App() {
   const [nativeHasRoot, setNativeHasRoot] = useState<boolean | null>(null);
   const [isRunningRootCmd, setIsRunningRootCmd] = useState<boolean>(false);
   const [rootExecOutput, setRootExecOutput] = useState<string | null>(null);
+
+  // Wi-Fi 2.4 GHz / 5 GHz state
+  const [wifiBandFilter, setWifiBandFilter] = useState<WifiBandFilter>(() => {
+    const stored = localStorage.getItem(STORAGE_WIFI_BAND_KEY);
+    if (stored === '2.4GHz' || stored === '5GHz' || stored === 'all') return stored;
+    return 'all';
+  });
+  const [previewWifiBssid, setPreviewWifiBssid] = useState<string | null>('a4:2b:8c:11:40:5a');
+  const [previewWifiScanCount, setPreviewWifiScanCount] = useState<number>(1);
+  const [wifiSnapshot, setWifiSnapshot] = useState<WifiScanSnapshot | null>(() =>
+    isNativeApk ? null : generatePreviewWifiSnapshot('a4:2b:8c:11:40:5a', 1)
+  );
+  const [isWifiScanning, setIsWifiScanning] = useState<boolean>(false);
+  const [isWifiConnecting, setIsWifiConnecting] = useState<boolean>(false);
+  const [wifiError, setWifiError] = useState<string | null>(null);
 
   const showNotice = useCallback((message: string) => {
     setFeedbackBanner(message);
@@ -169,6 +190,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [speedtestResults]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_WIFI_BAND_KEY, wifiBandFilter);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [wifiBandFilter]);
 
   // Read Android Chrome Network Information API when running in browser preview
   useEffect(() => {
@@ -322,6 +351,9 @@ export default function App() {
       if (res.granted) {
         showNotice('Izin sensor radio & lokasi diberikan. Membaca modem Android...');
         await fetchNativeSnapshot();
+        if (activeTab === 'wifi') {
+          void handleScanWifi();
+        }
       } else {
         showNotice('Izin Lokasi/Telepon ditolak. Aktifkan di Pengaturan Aplikasi Android.');
       }
@@ -330,6 +362,135 @@ export default function App() {
         err instanceof Error ? err.message : 'Gagal meminta izin Lokasi & Telepon Android.'
       );
     }
+  };
+
+  const handleScanWifi = useCallback(async () => {
+    setIsWifiScanning(true);
+    setWifiError(null);
+
+    if (nativePlugin?.scanWifiNetworks) {
+      try {
+        const raw = await nativePlugin.scanWifiNetworks({ activeScan: true });
+        setNativeGranted(Boolean(raw.granted));
+        const parsed = parseNativeWifiScan(raw);
+        setWifiSnapshot(parsed);
+        if (!parsed.granted) {
+          showNotice('Izin Lokasi diperlukan untuk memindai jaringan Wi-Fi 2.4/5 GHz.');
+        } else if (!parsed.wifiEnabled) {
+          showNotice('Wi-Fi perangkat sedang mati. Nyalakan lewat Panel Wi-Fi Android.');
+        } else {
+          showNotice(`Pemindaian selesai: ${parsed.networks.length} jaringan Wi-Fi ditemukan.`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memindai jaringan Wi-Fi Android.';
+        setWifiError(msg);
+      } finally {
+        setIsWifiScanning(false);
+      }
+      return;
+    }
+
+    // Browser preview mode: refresh deterministic preview AP list
+    window.setTimeout(() => {
+      setPreviewWifiScanCount((prev) => {
+        const next = prev + 1;
+        setWifiSnapshot(generatePreviewWifiSnapshot(previewWifiBssid, next));
+        return next;
+      });
+      setIsWifiScanning(false);
+    }, 320);
+  }, [nativePlugin, previewWifiBssid, showNotice]);
+
+  // Trigger Wi-Fi scan automatically when opening Wi-Fi tab on Native APK
+  useEffect(() => {
+    if (activeTab !== 'wifi' || !isNativeApk || !nativeGranted) return;
+    void handleScanWifi();
+  }, [activeTab, isNativeApk, nativeGranted, handleScanWifi]);
+
+  const handleConnectWifi = async ({
+    network,
+    password,
+    lockToBssid,
+    mode,
+  }: {
+    network: WifiNetworkItem;
+    password: string;
+    lockToBssid: boolean;
+    mode: 'direct' | 'suggestion';
+  }): Promise<{ connected: boolean; message?: string }> => {
+    setIsWifiConnecting(true);
+    setWifiError(null);
+
+    if (nativePlugin?.connectWifiNetwork) {
+      try {
+        const res = await nativePlugin.connectWifiNetwork({
+          ssid: network.ssid,
+          bssid: network.bssid,
+          password,
+          security: network.security,
+          lockToBssid,
+          mode,
+        });
+        if (res.connected) {
+          showNotice(
+            res.message ||
+              `Terhubung ke ${network.ssid} (${network.band === '5GHz' ? '5 GHz' : '2.4 GHz'}).`
+          );
+          window.setTimeout(() => {
+            void handleScanWifi();
+          }, 1200);
+        }
+        return { connected: Boolean(res.connected), message: res.message };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menghubungkan ke Wi-Fi.';
+        return { connected: false, message: msg };
+      } finally {
+        setIsWifiConnecting(false);
+      }
+    }
+
+    // Browser preview simulation
+    await new Promise((r) => window.setTimeout(r, 380));
+    setPreviewWifiBssid(network.bssid);
+    setWifiSnapshot(generatePreviewWifiSnapshot(network.bssid, previewWifiScanCount));
+    setIsWifiConnecting(false);
+    const bandTxt = network.band === '5GHz' ? '5 GHz' : '2.4 GHz';
+    showNotice(
+      `Terhubung ke ${network.ssid} (${bandTxt} · Ch ${network.channel}${lockToBssid ? ' · BSSID terkunci' : ''}).`
+    );
+    return { connected: true };
+  };
+
+  const handleDisconnectWifi = async () => {
+    if (nativePlugin?.disconnectWifiNetwork) {
+      try {
+        await nativePlugin.disconnectWifiNetwork();
+        showNotice('Koneksi Wi-Fi dalam aplikasi dilepaskan.');
+        window.setTimeout(() => {
+          void handleScanWifi();
+        }, 800);
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : 'Gagal memutuskan koneksi Wi-Fi.');
+      }
+      return;
+    }
+
+    setPreviewWifiBssid(null);
+    setWifiSnapshot(generatePreviewWifiSnapshot(null, previewWifiScanCount));
+    showNotice('Koneksi Wi-Fi pratinjau diputuskan.');
+  };
+
+  const handleOpenWifiSettings = async () => {
+    if (nativePlugin?.openWifiSettings) {
+      try {
+        await nativePlugin.openWifiSettings();
+        return;
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : 'Gagal membuka Panel Wi-Fi Android.');
+        return;
+      }
+    }
+    showNotice('Panel Wi-Fi cepat Android terbuka otomatis saat dijalankan dari APK SinyalLock.');
   };
 
   const handleOpenHiddenMenu = async (target: 'radioInfo' | 'samsungBand' | 'mtkBand') => {
@@ -666,7 +827,8 @@ export default function App() {
             className="hidden md:flex items-center gap-7 text-sm font-medium"
           >
             {NAV_ITEMS.map((item) => {
-              const active = activeTab === item.id;
+              const active =
+                activeTab === item.id || (item.id === 'bands' && activeTab === 'ca');
               return (
                 <button
                   key={item.id}
@@ -750,6 +912,43 @@ export default function App() {
           />
         )}
 
+        {(activeTab === 'bands' || activeTab === 'ca') && (
+          <div className="mb-5 flex items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Sub-menu konfigurasi seluler"
+              className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'bands'}
+                onClick={() => setActiveTab('bands')}
+                className={`min-h-[40px] px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'bands'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Lock Band 4G/5G
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'ca'}
+                onClick={() => setActiveTab('ca')}
+                className={`min-h-[40px] px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'ca'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Kombo CA
+              </button>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'bands' && (
           <BandLockView
             config={config}
@@ -812,6 +1011,25 @@ export default function App() {
               }))
             }
             onSaveCustomPreset={handleSaveCustomPreset}
+          />
+        )}
+
+        {activeTab === 'wifi' && (
+          <WifiManagerView
+            isNativeApk={isNativeApk}
+            nativeGranted={nativeGranted}
+            snapshot={wifiSnapshot}
+            isScanning={isWifiScanning}
+            isConnecting={isWifiConnecting}
+            bandFilter={wifiBandFilter}
+            wifiError={wifiError}
+            onChangeBandFilter={setWifiBandFilter}
+            onScanWifi={() => void handleScanWifi()}
+            onRequestPermissions={() => void handleRequestNativePermissions()}
+            onOpenWifiSettings={() => void handleOpenWifiSettings()}
+            onConnectWifi={handleConnectWifi}
+            onDisconnectWifi={() => void handleDisconnectWifi()}
+            onOpenSpeedtest={() => setActiveTab('speedtest')}
           />
         )}
 
@@ -882,7 +1100,8 @@ export default function App() {
         <div className="grid grid-cols-5 h-full">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = activeTab === item.id;
+            const active =
+              activeTab === item.id || (item.id === 'bands' && activeTab === 'ca');
             return (
               <button
                 key={item.id}

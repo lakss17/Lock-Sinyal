@@ -2,14 +2,28 @@ package id.sinyallock.rfmanager;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.MacAddress;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
+import android.net.wifi.ScanResult;
+import android.net.wifi.WifiConfiguration;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.net.wifi.WifiNetworkSpecifier;
+import android.net.wifi.WifiNetworkSuggestion;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.telephony.CellIdentityGsm;
 import android.telephony.CellIdentityLte;
 import android.telephony.CellIdentityNr;
@@ -46,12 +60,14 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONObject;
@@ -79,6 +95,7 @@ public class RadioMonitorPlugin extends Plugin {
     private TelephonyManager registeredCallbackTm = null;
     private Object activeTelephonyCallback = null;
     private PhoneStateListener legacyPhoneStateListener = null;
+    private ConnectivityManager.NetworkCallback activeWifiNetworkCallback = null;
 
     private boolean hasRadioPermissions() {
         Context ctx = getContext();
@@ -192,6 +209,7 @@ public class RadioMonitorPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         unregisterTelephonyCallbacks();
+        releaseActiveWifiBinding();
         super.handleOnDestroy();
     }
 
@@ -479,7 +497,7 @@ public class RadioMonitorPlugin extends Plugin {
         ret.put("isUsingCarrierAggregation", usingCa);
         ret.put("cellBandwidthsKhz", bwArray);
         ret.put("nrState", nrState);
-        ret.put("pluginVersion", "2.2");
+        ret.put("pluginVersion", "2.3");
 
         // Read live per-SIM SignalStrength merging callback + direct poll + reflection + toString()
         JSObject liveSigObj = readLiveSignalStrength(tm);
@@ -1083,6 +1101,487 @@ public class RadioMonitorPlugin extends Plugin {
         } finally {
             if (proc != null) {
                 proc.destroy();
+            }
+        }
+    }
+
+    // ==================== NATIVE WI-FI 2.4 GHz / 5 GHz SCAN & CONNECT ====================
+
+    private boolean hasLocationPermissionForWifi() {
+        Context ctx = getContext();
+        return (
+            ActivityCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        );
+    }
+
+    private String wifiStandardCodeToLabel(int code) {
+        switch (code) {
+            case 1:
+                return "Wi-Fi Legacy";
+            case 4:
+                return "Wi-Fi 4";
+            case 5:
+                return "Wi-Fi 5";
+            case 6:
+                return "Wi-Fi 6";
+            case 8:
+                return "Wi-Fi 7";
+            default:
+                return "";
+        }
+    }
+
+    private int channelWidthCodeToMHz(int code) {
+        switch (code) {
+            case ScanResult.CHANNEL_WIDTH_40MHZ:
+                return 40;
+            case ScanResult.CHANNEL_WIDTH_80MHZ:
+                return 80;
+            case ScanResult.CHANNEL_WIDTH_160MHZ:
+            case ScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ:
+                return 160;
+            case ScanResult.CHANNEL_WIDTH_20MHZ:
+            default:
+                return 20;
+        }
+    }
+
+    private String formatIpv4(int ipInt) {
+        if (ipInt == 0) return "";
+        return String.format(
+            Locale.US,
+            "%d.%d.%d.%d",
+            ipInt & 0xff,
+            (ipInt >> 8) & 0xff,
+            (ipInt >> 16) & 0xff,
+            (ipInt >> 24) & 0xff
+        );
+    }
+
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    private JSObject buildWifiScanPayload(WifiManager wifiManager, boolean throttled) {
+        JSObject ret = new JSObject();
+        ret.put("granted", true);
+        ret.put("wifiEnabled", wifiManager.isWifiEnabled());
+        boolean supports5G = true;
+        try {
+            supports5G = wifiManager.is5GHzBandSupported();
+        } catch (Exception ignored) {}
+        ret.put("is5GHzSupported", supports5G);
+        ret.put("throttled", throttled);
+        ret.put("timestampMs", System.currentTimeMillis());
+
+        JSObject connObj = new JSObject();
+        try {
+            WifiInfo info = wifiManager.getConnectionInfo();
+            if (info != null && info.getNetworkId() != -1 && info.getFrequency() > 0) {
+                connObj.put("connected", true);
+                connObj.put("ssid", info.getSSID() != null ? info.getSSID() : "");
+                connObj.put("bssid", info.getBSSID() != null ? info.getBSSID() : "");
+                connObj.put("frequencyMHz", info.getFrequency());
+                connObj.put("rssi", info.getRssi());
+                connObj.put("linkSpeedMbps", info.getLinkSpeed());
+                connObj.put("ipAddress", formatIpv4(info.getIpAddress()));
+                String std = "";
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    std = wifiStandardCodeToLabel(info.getWifiStandard());
+                }
+                connObj.put("wifiStandard", std);
+                ret.put("connection", connObj);
+            } else {
+                ret.put("connection", JSONObject.NULL);
+            }
+        } catch (Exception e) {
+            ret.put("connection", JSONObject.NULL);
+        }
+
+        JSArray networksArr = new JSArray();
+        try {
+            List<ScanResult> results = wifiManager.getScanResults();
+            if (results != null) {
+                for (ScanResult sr : results) {
+                    JSObject ap = new JSObject();
+                    ap.put("ssid", sr.SSID != null ? sr.SSID : "");
+                    ap.put("bssid", sr.BSSID != null ? sr.BSSID : "");
+                    ap.put("frequencyMHz", sr.frequency);
+                    ap.put("rssi", sr.level);
+                    ap.put("capabilities", sr.capabilities != null ? sr.capabilities : "");
+                    ap.put("channelWidthMHz", channelWidthCodeToMHz(sr.channelWidth));
+                    String std = "";
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        std = wifiStandardCodeToLabel(sr.getWifiStandard());
+                    }
+                    ap.put("wifiStandard", std);
+                    networksArr.put(ap);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        ret.put("networks", networksArr);
+        return ret;
+    }
+
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    @PluginMethod
+    public void scanWifiNetworks(PluginCall call) {
+        if (!hasLocationPermissionForWifi()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", false);
+            ret.put("wifiEnabled", false);
+            ret.put("is5GHzSupported", true);
+            ret.put("throttled", false);
+            ret.put("timestampMs", System.currentTimeMillis());
+            ret.put("connection", JSONObject.NULL);
+            ret.put("networks", new JSArray());
+            call.resolve(ret);
+            return;
+        }
+
+        Context appCtx = getContext().getApplicationContext();
+        WifiManager wifiManager = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
+        if (wifiManager == null) {
+            call.reject("WifiManager tidak tersedia pada perangkat ini.");
+            return;
+        }
+
+        if (!wifiManager.isWifiEnabled()) {
+            call.resolve(buildWifiScanPayload(wifiManager, false));
+            return;
+        }
+
+        boolean triggerFreshScan = Boolean.TRUE.equals(call.getBoolean("activeScan", true));
+        if (!triggerFreshScan) {
+            call.resolve(buildWifiScanPayload(wifiManager, false));
+            return;
+        }
+
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final BroadcastReceiver[] receiverHolder = new BroadcastReceiver[1];
+
+        Runnable finishScan = () -> {
+            if (completed.compareAndSet(false, true)) {
+                try {
+                    if (receiverHolder[0] != null) {
+                        appCtx.unregisterReceiver(receiverHolder[0]);
+                    }
+                } catch (Exception ignored) {}
+                call.resolve(buildWifiScanPayload(wifiManager, false));
+            }
+        };
+
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                boolean updated = intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false);
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(finishScan);
+                    try {
+                        appCtx.unregisterReceiver(this);
+                    } catch (Exception ignored) {}
+                    call.resolve(buildWifiScanPayload(wifiManager, !updated));
+                }
+            }
+        };
+        receiverHolder[0] = receiver;
+
+        try {
+            IntentFilter filter = new IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                appCtx.registerReceiver(receiver, filter);
+            }
+        } catch (Exception ignored) {}
+
+        boolean started = false;
+        try {
+            started = wifiManager.startScan();
+        } catch (Exception ignored) {}
+
+        if (!started) {
+            // Android 9+ background scan throttling: return latest fresh OS scan cache immediately
+            if (completed.compareAndSet(false, true)) {
+                try {
+                    appCtx.unregisterReceiver(receiver);
+                } catch (Exception ignored) {}
+                call.resolve(buildWifiScanPayload(wifiManager, true));
+            }
+            return;
+        }
+
+        // Wait up to 4.5s for fresh hardware scan callback
+        mainHandler.postDelayed(finishScan, 4500);
+    }
+
+    private synchronized void releaseActiveWifiBinding() {
+        Context appCtx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (appCtx == null) return;
+        ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(
+            Context.CONNECTIVITY_SERVICE
+        );
+        if (cm == null) return;
+
+        if (activeWifiNetworkCallback != null) {
+            try {
+                cm.unregisterNetworkCallback(activeWifiNetworkCallback);
+            } catch (Exception ignored) {}
+            activeWifiNetworkCallback = null;
+        }
+        try {
+            cm.bindProcessToNetwork(null);
+        } catch (Exception ignored) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    @PluginMethod
+    public void connectWifiNetwork(PluginCall call) {
+        String ssid = call.getString("ssid", "");
+        String bssid = call.getString("bssid", "");
+        String password = call.getString("password", "");
+        String security = call.getString("security", "WPA2");
+        boolean lockToBssid = Boolean.TRUE.equals(call.getBoolean("lockToBssid", true));
+        String mode = call.getString("mode", "direct"); // "direct" or "suggestion"
+
+        if (ssid == null || ssid.trim().isEmpty()) {
+            call.reject("SSID Wi-Fi tidak boleh kosong.");
+            return;
+        }
+
+        Context appCtx = getContext().getApplicationContext();
+        WifiManager wifiManager = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
+        if (wifiManager == null) {
+            call.reject("WifiManager tidak tersedia.");
+            return;
+        }
+        if (!wifiManager.isWifiEnabled()) {
+            JSObject res = new JSObject();
+            res.put("connected", false);
+            res.put("message", "Wi-Fi perangkat sedang nonaktif. Aktifkan Wi-Fi terlebih dahulu.");
+            call.resolve(res);
+            return;
+        }
+
+        // Android 10+ (API 29+): WifiNetworkSuggestion (persistent system) or WifiNetworkSpecifier (direct BSSID-locked in-app)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if ("suggestion".equals(mode)) {
+                try {
+                    WifiNetworkSuggestion.Builder sb = new WifiNetworkSuggestion.Builder().setSsid(
+                        ssid
+                    );
+                    if (lockToBssid && bssid != null && !bssid.trim().isEmpty()) {
+                        try {
+                            sb.setBssid(MacAddress.fromString(bssid.trim()));
+                        } catch (Exception ignored) {}
+                    }
+                    if (!"OPEN".equalsIgnoreCase(security) && password != null && !password.isEmpty()) {
+                        if ("WPA3".equalsIgnoreCase(security)) {
+                            sb.setWpa3Passphrase(password);
+                        } else {
+                            sb.setWpa2Passphrase(password);
+                        }
+                    }
+                    List<WifiNetworkSuggestion> list = new ArrayList<>();
+                    list.add(sb.build());
+                    int status = wifiManager.addNetworkSuggestions(list);
+                    JSObject res = new JSObject();
+                    boolean ok =
+                        status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ||
+                        status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE;
+                    res.put("connected", ok);
+                    res.put("method", "suggestion");
+                    res.put("statusCode", status);
+                    res.put(
+                        "message",
+                        ok
+                            ? "Profil Wi-Fi " + ssid + " berhasil disimpan ke sistem Android (prioritas " + (lockToBssid ? "BSSID terkunci" : "otomatis") + ")."
+                            : "Gagal menambahkan saran Wi-Fi sistem (kode " + status + ")."
+                    );
+                    call.resolve(res);
+                    return;
+                } catch (Exception e) {
+                    call.reject("Gagal menyimpan profil Wi-Fi: " + e.getMessage());
+                    return;
+                }
+            }
+
+            ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(
+                Context.CONNECTIVITY_SERVICE
+            );
+            if (cm == null) {
+                call.reject("ConnectivityManager tidak tersedia.");
+                return;
+            }
+
+            try {
+                WifiNetworkSpecifier.Builder specBuilder = new WifiNetworkSpecifier.Builder().setSsid(
+                    ssid
+                );
+                if (lockToBssid && bssid != null && !bssid.trim().isEmpty()) {
+                    try {
+                        specBuilder.setBssid(MacAddress.fromString(bssid.trim()));
+                    } catch (Exception ignored) {}
+                }
+                if (!"OPEN".equalsIgnoreCase(security) && password != null && !password.isEmpty()) {
+                    if ("WPA3".equalsIgnoreCase(security)) {
+                        specBuilder.setWpa3Passphrase(password);
+                    } else {
+                        specBuilder.setWpa2Passphrase(password);
+                    }
+                }
+
+                NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .setNetworkSpecifier(specBuilder.build())
+                    .build();
+
+                releaseActiveWifiBinding();
+
+                final AtomicBoolean done = new AtomicBoolean(false);
+                ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(@NonNull Network network) {
+                        try {
+                            cm.bindProcessToNetwork(network);
+                        } catch (Exception ignored) {}
+                        if (done.compareAndSet(false, true)) {
+                            JSObject res = new JSObject();
+                            res.put("connected", true);
+                            res.put("method", "specifier");
+                            res.put("ssid", ssid);
+                            res.put("bssid", bssid);
+                            res.put(
+                                "message",
+                                "Terhubung langsung ke " + ssid + (lockToBssid ? " (terkunci ke pita BSSID ini)" : "") + "."
+                            );
+                            call.resolve(res);
+                        }
+                    }
+
+                    @Override
+                    public void onUnavailable() {
+                        if (done.compareAndSet(false, true)) {
+                            releaseActiveWifiBinding();
+                            JSObject res = new JSObject();
+                            res.put("connected", false);
+                            res.put("method", "specifier");
+                            res.put(
+                                "message",
+                                "Koneksi dibatalkan atau gagal autentikasi ke " + ssid + ". Periksa kata sandi atau konfirmasi dialog Android."
+                            );
+                            call.resolve(res);
+                        }
+                    }
+
+                    @Override
+                    public void onLost(@NonNull Network network) {
+                        try {
+                            cm.bindProcessToNetwork(null);
+                        } catch (Exception ignored) {}
+                    }
+                };
+
+                synchronized (this) {
+                    activeWifiNetworkCallback = cb;
+                }
+                cm.requestNetwork(request, cb, 25000);
+                return;
+            } catch (Exception e) {
+                call.reject("Gagal meminta koneksi Wi-Fi Android: " + e.getMessage());
+                return;
+            }
+        }
+
+        // Android 8 - 9 (API 26-28): Legacy WifiConfiguration connect
+        try {
+            WifiConfiguration conf = new WifiConfiguration();
+            conf.SSID = "\"" + ssid.replace("\"", "\\\"") + "\"";
+            if (lockToBssid && bssid != null && !bssid.trim().isEmpty()) {
+                conf.BSSID = bssid.trim();
+            }
+            if ("OPEN".equalsIgnoreCase(security)) {
+                conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
+            } else {
+                conf.preSharedKey = "\"" + (password != null ? password : "") + "\"";
+            }
+
+            int netId = wifiManager.addNetwork(conf);
+            if (netId == -1) {
+                JSObject res = new JSObject();
+                res.put("connected", false);
+                res.put("method", "legacy");
+                res.put("message", "Sistem Android menolak penambahan konfigurasi Wi-Fi " + ssid + ".");
+                call.resolve(res);
+                return;
+            }
+            wifiManager.disconnect();
+            boolean enabled = wifiManager.enableNetwork(netId, true);
+            wifiManager.reconnect();
+
+            JSObject res = new JSObject();
+            res.put("connected", enabled);
+            res.put("method", "legacy");
+            res.put("ssid", ssid);
+            res.put("bssid", bssid);
+            res.put(
+                "message",
+                enabled
+                    ? "Menghubungkan ke " + ssid + " melalui konfigurasi Wi-Fi perangkat..."
+                    : "Gagal mengaktifkan jaringan " + ssid + "."
+            );
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("Gagal menghubungkan Wi-Fi: " + e.getMessage());
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @PluginMethod
+    public void disconnectWifiNetwork(PluginCall call) {
+        releaseActiveWifiBinding();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
+                Context appCtx = getContext().getApplicationContext();
+                WifiManager wifiManager = (WifiManager) appCtx.getSystemService(
+                    Context.WIFI_SERVICE
+                );
+                if (wifiManager != null) {
+                    wifiManager.disconnect();
+                }
+            } catch (Exception ignored) {}
+        }
+        JSObject res = new JSObject();
+        res.put("disconnected", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openWifiSettings(PluginCall call) {
+        try {
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                intent = new Intent(Settings.Panel.ACTION_WIFI);
+            } else {
+                intent = new Intent(Settings.ACTION_WIFI_SETTINGS);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_WIFI_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(fallback);
+                JSObject res = new JSObject();
+                res.put("opened", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Gagal membuka panel Wi-Fi Android: " + ex.getMessage());
             }
         }
     }
