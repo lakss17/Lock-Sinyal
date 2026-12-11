@@ -43,6 +43,8 @@ export interface NativeLiveSignalStrength {
   nrRsrp?: number | null;
   nrRsrq?: number | null;
   nrSinr?: number | null;
+  sinrSource?: string | null;
+  rawText?: string | null;
 }
 
 export interface NativeRadioSnapshot {
@@ -57,7 +59,9 @@ export interface NativeRadioSnapshot {
   isUsingCarrierAggregation: boolean;
   cellBandwidthsKhz: number[];
   nrState: string; // "NONE", "RESTRICTED", "NOT_RESTRICTED", "CONNECTED"
+  pluginVersion?: string | null;
   liveSignalStrength?: NativeLiveSignalStrength | null;
+  rawSignalStrength?: string | null;
   cells: NativeCellRecord[];
   rootDumpsysCA?: string | null;
   timestampMs: number;
@@ -71,6 +75,9 @@ export interface ParsedNativeRadioState {
   totalBandwidthMHz: number;
   isCaActive: boolean;
   sinrAvailable: boolean;
+  sinrSource: string;
+  pluginVersion: string;
+  rawSignalStrength: string;
   frame: TelemetryFrame;
 }
 
@@ -333,7 +340,7 @@ export function parseNativeRadioSnapshot(
     snapshot.networkOperatorNumeric || plmnFromSim || plmnFromCell
   );
 
-  // Per-SIM live SignalStrength from TelephonyManager.getSignalStrength()
+  // Per-SIM live SignalStrength from TelephonyManager.getSignalStrength() / callback / reflection
   const live = snapshot.liveSignalStrength ?? null;
   const isPrimaryNr = primaryCell?.type === 'NR';
 
@@ -341,15 +348,19 @@ export function parseNativeRadioSnapshot(
   const cellPrimarySinr = normalizeOptionalSinr(primaryCell?.sinr);
   const rootDumpsysSinr = extractRootDumpsysSinr(snapshot.rootDumpsysCA);
 
-  // Prefer per-SIM liveSignalStrength when available (fixes OEMs returning UNAVAILABLE or stale 0 in CellInfo)
-  let resolvedPrimarySinr: number | null = null;
-  if (livePrimarySinr !== null && (cellPrimarySinr === null || cellPrimarySinr === 0 || livePrimarySinr !== 0)) {
-    resolvedPrimarySinr = livePrimarySinr;
-  } else if (cellPrimarySinr !== null) {
-    resolvedPrimarySinr = cellPrimarySinr;
-  } else if (rootDumpsysSinr !== null) {
-    resolvedPrimarySinr = rootDumpsysSinr;
-  }
+  // Pick best SINR: always prefer a valid non-zero reading across liveSignalStrength, CellInfo, and dumpsys
+  // before falling back to 0 (prevents OEM dummy 0 in one API from hiding real SINR in another!)
+  const sinrCandidates: Array<{ val: number | null; src: string }> = [
+    { val: livePrimarySinr, src: live?.sinrSource || 'liveSignalStrength' },
+    { val: cellPrimarySinr, src: 'cellInfo' },
+    { val: rootDumpsysSinr, src: 'dumpsys' },
+  ];
+
+  const nonZeroMatch = sinrCandidates.find((c) => c.val !== null && c.val !== 0);
+  const anyMatch = nonZeroMatch ?? sinrCandidates.find((c) => c.val !== null) ?? null;
+
+  const resolvedPrimarySinr: number | null = anyMatch ? anyMatch.val : null;
+  const sinrSource = anyMatch ? anyMatch.src : 'none';
   const sinrAvailable = resolvedPrimarySinr !== null;
   const primarySinrValue = resolvedPrimarySinr ?? 0;
 
@@ -651,6 +662,9 @@ export function parseNativeRadioSnapshot(
     totalBandwidthMHz,
     isCaActive: isLteCa || is5gNsa || carriers.length > 1,
     sinrAvailable,
+    sinrSource,
+    pluginVersion: snapshot.pluginVersion || '2.0',
+    rawSignalStrength: snapshot.rawSignalStrength || live?.rawText || '',
     frame,
   };
 }

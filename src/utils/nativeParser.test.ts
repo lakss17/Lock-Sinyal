@@ -286,3 +286,49 @@ test('parseNativeRadioSnapshot marks sinrAvailable=false instead of faking 0 dB 
   assert.equal(parsed.frame.point.sinrAvailable, false);
   assert.equal(parsed.frame.carriers[0].sinrAvailable, false);
 });
+
+test('parseNativeRadioSnapshot prefers non-zero valid SINR over OEM dummy 0 across SignalStrength and CellInfo', () => {
+  const mixedZeroSnap: NativeRadioSnapshot = {
+    granted: true,
+    activeSubId: 1,
+    simSlot: 1,
+    sims: [],
+    operatorName: 'XL',
+    networkOperatorNumeric: '51011',
+    dataNetworkType: 'LTE',
+    overrideNetworkType: 'NONE',
+    isUsingCarrierAggregation: false,
+    cellBandwidthsKhz: [20000],
+    nrState: 'NONE',
+    pluginVersion: '2.2',
+    liveSignalStrength: { lteSinr: 0, sinrSource: 'getSignalStrength' },
+    cells: [
+      {
+        type: 'LTE',
+        registered: true,
+        band: 3,
+        arfcn: 1850,
+        pci: 214,
+        ci: 50001,
+        tac: 1200,
+        bandwidthKhz: 20000,
+        rsrp: -88,
+        rsrq: -9,
+        sinr: 18,
+        rssi: -62,
+        cqi: 12,
+        timingAdvance: 4,
+        mcc: '510',
+        mnc: '11',
+        operatorAlpha: 'XL',
+      },
+    ],
+    timestampMs: 1735689600000,
+  };
+
+  const parsed = parseNativeRadioSnapshot(mixedZeroSnap);
+  assert.equal(parsed.sinrAvailable, true);
+  assert.equal(parsed.frame.point.sinr, 18);
+  assert.equal(parsed.sinrSource, 'cellInfo');
+  assert.equal(parsed.pluginVersion, '2.2');
+});

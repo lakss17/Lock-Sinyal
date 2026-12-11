@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.telephony.CellIdentityGsm;
 import android.telephony.CellIdentityLte;
 import android.telephony.CellIdentityNr;
@@ -21,6 +23,7 @@ import android.telephony.CellSignalStrengthGsm;
 import android.telephony.CellSignalStrengthLte;
 import android.telephony.CellSignalStrengthNr;
 import android.telephony.CellSignalStrengthWcdma;
+import android.telephony.PhoneStateListener;
 import android.telephony.ServiceState;
 import android.telephony.SignalStrength;
 import android.telephony.SubscriptionInfo;
@@ -42,8 +45,10 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -67,11 +72,13 @@ import org.json.JSONObject;
 public class RadioMonitorPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile String latestOverrideNetworkType = "NONE";
     private volatile SignalStrength latestSignalStrength = null;
     private volatile int registeredCallbackSubId = -1;
     private TelephonyManager registeredCallbackTm = null;
     private Object activeTelephonyCallback = null;
+    private PhoneStateListener legacyPhoneStateListener = null;
 
     private boolean hasRadioPermissions() {
         Context ctx = getContext();
@@ -112,35 +119,70 @@ public class RadioMonitorPlugin extends Plugin {
     }
 
     @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
     private synchronized void ensureTelephonyCallbacks(TelephonyManager tm, int subId) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        if (
+            registeredCallbackSubId == subId &&
+            (activeTelephonyCallback != null || legacyPhoneStateListener != null)
+        ) {
             return;
         }
-        if (registeredCallbackSubId == subId && activeTelephonyCallback != null) {
+        unregisterTelephonyCallbacks();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                RadioStateCallbackS cb = new RadioStateCallbackS();
+                tm.registerTelephonyCallback(executor, cb);
+                activeTelephonyCallback = cb;
+                registeredCallbackTm = tm;
+                registeredCallbackSubId = subId;
+            } catch (Exception ignored) {
+                // Device OEM may restrict callback; direct tm.getSignalStrength() fallback handles it
+            }
             return;
         }
-        try {
-            unregisterTelephonyCallbacks();
-            RadioStateCallbackS cb = new RadioStateCallbackS();
-            tm.registerTelephonyCallback(executor, cb);
-            activeTelephonyCallback = cb;
-            registeredCallbackTm = tm;
-            registeredCallbackSubId = subId;
-        } catch (Exception ignored) {
-            // Device OEM may restrict callback; direct tm.getSignalStrength() fallback handles it
-        }
+
+        // Android 8 - 11 (API 26-30): register PhoneStateListener on Main Looper for live SignalStrength push
+        final TelephonyManager targetTm = tm;
+        final int targetSub = subId;
+        mainHandler.post(() -> {
+            synchronized (RadioMonitorPlugin.this) {
+                try {
+                    PhoneStateListener listener = new PhoneStateListener() {
+                        @Override
+                        public void onSignalStrengthsChanged(SignalStrength signalStrength) {
+                            latestSignalStrength = signalStrength;
+                        }
+                    };
+                    targetTm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS);
+                    legacyPhoneStateListener = listener;
+                    registeredCallbackTm = targetTm;
+                    registeredCallbackSubId = targetSub;
+                } catch (Exception ignored) {}
+            }
+        });
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
+    @SuppressWarnings("deprecation")
     private synchronized void unregisterTelephonyCallbacks() {
-        if (registeredCallbackTm != null && activeTelephonyCallback instanceof TelephonyCallback) {
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            registeredCallbackTm != null &&
+            activeTelephonyCallback instanceof TelephonyCallback
+        ) {
             try {
                 registeredCallbackTm.unregisterTelephonyCallback(
                     (TelephonyCallback) activeTelephonyCallback
                 );
             } catch (Exception ignored) {}
         }
+        if (registeredCallbackTm != null && legacyPhoneStateListener != null) {
+            try {
+                registeredCallbackTm.listen(legacyPhoneStateListener, PhoneStateListener.LISTEN_NONE);
+            } catch (Exception ignored) {}
+        }
         activeTelephonyCallback = null;
+        legacyPhoneStateListener = null;
         registeredCallbackTm = null;
         registeredCallbackSubId = -1;
         latestOverrideNetworkType = "NONE";
@@ -149,9 +191,7 @@ public class RadioMonitorPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            unregisterTelephonyCallbacks();
-        }
+        unregisterTelephonyCallbacks();
         super.handleOnDestroy();
     }
 
@@ -439,9 +479,12 @@ public class RadioMonitorPlugin extends Plugin {
         ret.put("isUsingCarrierAggregation", usingCa);
         ret.put("cellBandwidthsKhz", bwArray);
         ret.put("nrState", nrState);
+        ret.put("pluginVersion", "2.2");
 
-        // Read live per-SIM SignalStrength (crucial on OEMs where CellInfo.getRssnr() returns UNAVAILABLE)
-        ret.put("liveSignalStrength", readLiveSignalStrength(tm));
+        // Read live per-SIM SignalStrength merging callback + direct poll + reflection + toString()
+        JSObject liveSigObj = readLiveSignalStrength(tm);
+        ret.put("liveSignalStrength", liveSigObj);
+        ret.put("rawSignalStrength", liveSigObj.optString("rawText", ""));
 
         // Convert real CellInfo list
         JSArray cellsArray = new JSArray();
@@ -466,100 +509,199 @@ public class RadioMonitorPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    private Integer pickBetterSinr(Integer current, Integer candidate) {
+        if (candidate == null || !isValidSinr(candidate)) return current;
+        if (current == null) return candidate;
+        if (current == 0 && candidate != 0) return candidate;
+        return current;
+    }
+
     @SuppressLint("MissingPermission")
     private JSObject readLiveSignalStrength(TelephonyManager tm) {
         JSObject obj = new JSObject();
-        SignalStrength sig = null;
+        SignalStrength polledSig = null;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                sig = tm.getSignalStrength();
+                polledSig = tm.getSignalStrength();
             }
         } catch (Exception ignored) {}
-        if (sig == null) {
-            sig = latestSignalStrength;
-        }
-        if (sig == null) {
-            return obj;
-        }
 
-        boolean foundLte = false;
-        boolean foundNr = false;
+        SignalStrength cbSig = latestSignalStrength;
+        SignalStrength[] candidates = new SignalStrength[] { cbSig, polledSig };
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        Integer bestLteRsrp = null;
+        Integer bestLteRsrq = null;
+        Integer bestLteSinr = null;
+        Integer bestLteRssi = null;
+        Integer bestLteCqi = null;
+        Integer bestLteTa = null;
+        Integer bestNrRsrp = null;
+        Integer bestNrRsrq = null;
+        Integer bestNrSinr = null;
+        String sinrSource = "none";
+        String rawText = "";
+
+        for (int idx = 0; idx < candidates.length; idx++) {
+            SignalStrength sig = candidates[idx];
+            if (sig == null) continue;
+            String srcLabel = idx == 0 ? "callback" : "getSignalStrength";
+
+            String sigStr = "";
             try {
-                List<CellSignalStrengthLte> lteList = sig.getCellSignalStrengths(
-                    CellSignalStrengthLte.class
-                );
-                if (lteList != null && !lteList.isEmpty()) {
-                    CellSignalStrengthLte lte = lteList.get(0);
-                    foundLte = true;
-                    putValidInt(obj, "lteRsrp", lte.getRsrp());
-                    putValidInt(obj, "lteRsrq", lte.getRsrq());
-                    putValidSinr(obj, "lteSinr", lte.getRssnr());
-                    putValidInt(obj, "lteRssi", lte.getRssi());
-                    putValidInt(obj, "lteCqi", lte.getCqi());
-                    putValidInt(obj, "lteTa", lte.getTimingAdvance());
+                sigStr = sig.toString();
+                if (rawText.isEmpty() && sigStr != null) {
+                    rawText = sigStr.length() > 450 ? sigStr.substring(0, 450) : sigStr;
                 }
             } catch (Exception ignored) {}
 
-            try {
-                List<CellSignalStrengthNr> nrList = sig.getCellSignalStrengths(
-                    CellSignalStrengthNr.class
-                );
-                if (nrList != null && !nrList.isEmpty()) {
-                    CellSignalStrengthNr nr = nrList.get(0);
-                    foundNr = true;
-                    int rsrp = nr.getSsRsrp();
-                    if (rsrp == CellInfo.UNAVAILABLE) rsrp = nr.getCsiRsrp();
-                    int rsrq = nr.getSsRsrq();
-                    if (rsrq == CellInfo.UNAVAILABLE) rsrq = nr.getCsiRsrq();
-                    int sinr = nr.getSsSinr();
-                    if (sinr == CellInfo.UNAVAILABLE) sinr = nr.getCsiSinr();
-                    putValidInt(obj, "nrRsrp", rsrp);
-                    putValidInt(obj, "nrRsrq", rsrq);
-                    putValidSinr(obj, "nrSinr", sinr);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    List<CellSignalStrengthLte> lteList = sig.getCellSignalStrengths(
+                        CellSignalStrengthLte.class
+                    );
+                    if (lteList != null && !lteList.isEmpty()) {
+                        CellSignalStrengthLte lte = lteList.get(0);
+                        if (bestLteRsrp == null && isValidGenericInt(lte.getRsrp())) {
+                            bestLteRsrp = lte.getRsrp();
+                        }
+                        if (bestLteRsrq == null && isValidGenericInt(lte.getRsrq())) {
+                            bestLteRsrq = lte.getRsrq();
+                        }
+                        if (bestLteRssi == null && isValidGenericInt(lte.getRssi())) {
+                            bestLteRssi = lte.getRssi();
+                        }
+                        if (bestLteCqi == null && isValidGenericInt(lte.getCqi())) {
+                            bestLteCqi = lte.getCqi();
+                        }
+                        if (bestLteTa == null && isValidGenericInt(lte.getTimingAdvance())) {
+                            bestLteTa = lte.getTimingAdvance();
+                        }
+                        int rssnr = lte.getRssnr();
+                        Integer nextSinr = pickBetterSinr(bestLteSinr, rssnr);
+                        if (!Objects.equals(nextSinr, bestLteSinr)) {
+                            bestLteSinr = nextSinr;
+                            sinrSource = srcLabel;
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                try {
+                    List<CellSignalStrengthNr> nrList = sig.getCellSignalStrengths(
+                        CellSignalStrengthNr.class
+                    );
+                    if (nrList != null && !nrList.isEmpty()) {
+                        CellSignalStrengthNr nr = nrList.get(0);
+                        int rsrp = nr.getSsRsrp();
+                        if (rsrp == CellInfo.UNAVAILABLE) rsrp = nr.getCsiRsrp();
+                        int rsrq = nr.getSsRsrq();
+                        if (rsrq == CellInfo.UNAVAILABLE) rsrq = nr.getCsiRsrq();
+                        int sinr = nr.getSsSinr();
+                        if (sinr == CellInfo.UNAVAILABLE) sinr = nr.getCsiSinr();
+
+                        if (bestNrRsrp == null && isValidGenericInt(rsrp)) bestNrRsrp = rsrp;
+                        if (bestNrRsrq == null && isValidGenericInt(rsrq)) bestNrRsrq = rsrq;
+                        Integer nextNrSinr = pickBetterSinr(bestNrSinr, sinr);
+                        if (!Objects.equals(nextNrSinr, bestNrSinr)) {
+                            bestNrSinr = nextNrSinr;
+                            sinrSource = srcLabel + "-nr";
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // OEM Reflection fallback: SignalStrength.getLteRssnr() (works on Xiaomi/Oppo/Vivo/Samsung/MTK ROMs)
+            if (bestLteSinr == null || bestLteSinr == 0) {
+                try {
+                    Method m = sig.getClass().getMethod("getLteRssnr");
+                    Object val = m.invoke(sig);
+                    if (val instanceof Integer) {
+                        Integer nextSinr = pickBetterSinr(bestLteSinr, (Integer) val);
+                        if (!Objects.equals(nextSinr, bestLteSinr)) {
+                            bestLteSinr = nextSinr;
+                            sinrSource = "reflection";
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // Full multi-match toString() fallback (allows spaces around '=' & checks all OEM field names)
+            if (sigStr != null && !sigStr.isEmpty()) {
+                if (bestLteSinr == null || bestLteSinr == 0) {
+                    Integer strSinr = extractBestSinrRegex(
+                        sigStr,
+                        "(?:rssnr|lteRssnr|lteSnr|mRssnr|sinr|snr)\\s*[:=]\\s*(-?\\d+)"
+                    );
+                    Integer nextSinr = pickBetterSinr(bestLteSinr, strSinr);
+                    if (!Objects.equals(nextSinr, bestLteSinr)) {
+                        bestLteSinr = nextSinr;
+                        sinrSource = "toString";
+                    }
                 }
-            } catch (Exception ignored) {}
+                if (bestLteRsrp == null) {
+                    Integer strRsrp = extractIntRegex(sigStr, "\\brsrp\\s*[:=]\\s*(-?\\d+)");
+                    if (strRsrp != null && strRsrp >= -140 && strRsrp <= -40) {
+                        bestLteRsrp = strRsrp;
+                    }
+                }
+                if (bestLteRsrq == null) {
+                    Integer strRsrq = extractIntRegex(sigStr, "\\brsrq\\s*[:=]\\s*(-?\\d+)");
+                    if (strRsrq != null && strRsrq >= -34 && strRsrq <= 3) {
+                        bestLteRsrq = strRsrq;
+                    }
+                }
+                if (bestNrSinr == null || bestNrSinr == 0) {
+                    Integer strNrSinr = extractBestSinrRegex(
+                        sigStr,
+                        "(?:ssSinr|csiSinr)\\s*[:=]\\s*(-?\\d+)"
+                    );
+                    Integer nextNrSinr = pickBetterSinr(bestNrSinr, strNrSinr);
+                    if (!Objects.equals(nextNrSinr, bestNrSinr)) {
+                        bestNrSinr = nextNrSinr;
+                        sinrSource = "toString-nr";
+                    }
+                }
+            }
         }
 
-        // Fallback parse from SignalStrength.toString() (handles API 28 & OEMs hiding rssnr in CellInfo)
-        try {
-            String raw = sig.toString();
-            if (!foundLte || obj.isNull("lteSinr")) {
-                Integer parsedRssnr = extractIntRegex(raw, "rssnr=(-?\\d+)");
-                if (parsedRssnr != null && isValidSinr(parsedRssnr)) {
-                    obj.put("lteSinr", parsedRssnr);
-                }
-            }
-            if (!foundLte || obj.isNull("lteRsrp")) {
-                Integer parsedRsrp = extractIntRegex(raw, "\\brsrp=(-?\\d+)");
-                if (parsedRsrp != null && parsedRsrp >= -140 && parsedRsrp <= -40) {
-                    obj.put("lteRsrp", parsedRsrp);
-                }
-            }
-            if (!foundLte || obj.isNull("lteRsrq")) {
-                Integer parsedRsrq = extractIntRegex(raw, "\\brsrq=(-?\\d+)");
-                if (parsedRsrq != null && parsedRsrq >= -34 && parsedRsrq <= 3) {
-                    obj.put("lteRsrq", parsedRsrq);
-                }
-            }
-            if (!foundNr || obj.isNull("nrSinr")) {
-                Integer parsedNrSinr = extractIntRegex(raw, "ssSinr=(-?\\d+)");
-                if (parsedNrSinr == null) {
-                    parsedNrSinr = extractIntRegex(raw, "csiSinr=(-?\\d+)");
-                }
-                if (parsedNrSinr != null && isValidSinr(parsedNrSinr)) {
-                    obj.put("nrSinr", parsedNrSinr);
-                }
-            }
-        } catch (Exception ignored) {}
+        obj.put("lteRsrp", bestLteRsrp != null ? bestLteRsrp : JSONObject.NULL);
+        obj.put("lteRsrq", bestLteRsrq != null ? bestLteRsrq : JSONObject.NULL);
+        obj.put("lteSinr", bestLteSinr != null ? bestLteSinr : JSONObject.NULL);
+        obj.put("lteRssi", bestLteRssi != null ? bestLteRssi : JSONObject.NULL);
+        obj.put("lteCqi", bestLteCqi != null ? bestLteCqi : JSONObject.NULL);
+        obj.put("lteTa", bestLteTa != null ? bestLteTa : JSONObject.NULL);
+        obj.put("nrRsrp", bestNrRsrp != null ? bestNrRsrp : JSONObject.NULL);
+        obj.put("nrRsrq", bestNrRsrq != null ? bestNrRsrq : JSONObject.NULL);
+        obj.put("nrSinr", bestNrSinr != null ? bestNrSinr : JSONObject.NULL);
+        obj.put("sinrSource", sinrSource);
+        obj.put("rawText", rawText);
 
         return obj;
     }
 
+    private boolean isValidGenericInt(int value) {
+        return !(
+            value == Integer.MAX_VALUE ||
+            value == Integer.MIN_VALUE ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && value == CellInfo.UNAVAILABLE)
+        );
+    }
+
+    private Integer extractBestSinrRegex(String text, String pattern) {
+        if (text == null) return null;
+        Integer best = null;
+        Matcher m = Pattern.compile(pattern, Pattern.CASE_INSENSITIVE).matcher(text);
+        while (m.find()) {
+            try {
+                int val = Integer.parseInt(m.group(1));
+                best = pickBetterSinr(best, val);
+            } catch (NumberFormatException ignored) {}
+        }
+        return best;
+    }
+
     private Integer extractIntRegex(String text, String pattern) {
         if (text == null) return null;
-        Matcher m = Pattern.compile(pattern).matcher(text);
+        Matcher m = Pattern.compile(pattern, Pattern.CASE_INSENSITIVE).matcher(text);
         if (m.find()) {
             try {
                 return Integer.parseInt(m.group(1));
@@ -610,7 +752,15 @@ public class RadioMonitorPlugin extends Plugin {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 putValidInt(obj, "rsrp", ss.getRsrp());
                 putValidInt(obj, "rsrq", ss.getRsrq());
-                putValidSinr(obj, "sinr", ss.getRssnr());
+                Integer cellSinr = isValidSinr(ss.getRssnr()) ? ss.getRssnr() : null;
+                if (cellSinr == null || cellSinr == 0) {
+                    Integer fromStr = extractBestSinrRegex(
+                        ss.toString(),
+                        "(?:rssnr|sinr|snr)\\s*[:=]\\s*(-?\\d+)"
+                    );
+                    cellSinr = pickBetterSinr(cellSinr, fromStr);
+                }
+                obj.put("sinr", cellSinr != null ? cellSinr : JSONObject.NULL);
                 putValidInt(obj, "cqi", ss.getCqi());
             } else {
                 putValidInt(obj, "rsrp", ss.getDbm());

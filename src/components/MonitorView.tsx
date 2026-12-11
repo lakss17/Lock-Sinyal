@@ -751,6 +751,22 @@ export function MonitorView({
                 Buka Eksekusi Lock
               </button>
             </div>
+            {isNativeApk && nativeParsed && (
+              <details className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+                <summary className="cursor-pointer font-medium text-slate-600 dark:text-slate-300 select-none">
+                  Diagnostik Sensor Modem (v{nativeParsed.pluginVersion})
+                </summary>
+                <div className="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] space-y-1 break-all">
+                  <div>
+                    <span className="text-slate-400">SINR source:</span> {nativeParsed.sinrSource}
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Raw SignalStrength:</span>{' '}
+                    {nativeParsed.rawSignalStrength || '(kosong)'}
+                  </div>
+                </div>
+              </details>
+            )}
           </section>
 
           {/* Neighbor Cells */}
